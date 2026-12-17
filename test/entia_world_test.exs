@@ -142,6 +142,18 @@ defmodule EntiaWorldTest do
     assert {:ok, %{state: %{value: 10}}} = Actor.reload(a)
   end
 
+  test "a command immediately after deactivation resumes the saved actor", %{a: actor} do
+    assert {:ok, 2} = Actor.command(actor, :add, amount: 1)
+
+    for step <- 2..20 do
+      previous = Actor.whereis(actor)
+      :ok = Actor.deactivate(actor)
+      assert is_nil(Actor.whereis(actor))
+      assert Actor.command(actor, :add, amount: 1) == {:ok, step * 2}
+      refute Actor.whereis(actor) == previous
+    end
+  end
+
   test "idle passivation releases the lease and a deadline wakes a fresh PID", %{a: a, world: w} do
     {:ok, sub} = Actor.subscribe(a, fields: [:value])
     :ok = Actor.command(a, :delay, ms: 500)

@@ -7,12 +7,10 @@ defmodule EntiaWorld.Runtime do
 
   @lease_ms 120_000
 
-  def whereis(world, address) do
-    case Registry.lookup(EntiaWorld.Registry, {world.db, address}) do
-      [{pid, _}] -> pid
-      [] -> nil
-    end
-  end
+  # The :via lookup also checks liveness while Registry cleans up a stopped worker.
+  def whereis(world, address), do: GenServer.whereis(via(world, address))
+
+  defp via(world, address), do: {:via, Registry, {EntiaWorld.Registry, {world.db, address}}}
 
   def activate(world, {type, _} = address) do
     case whereis(world, address) do
@@ -60,7 +58,7 @@ defmodule EntiaWorld.Runtime do
   def start_link({world, address} = args) do
     GenServer.start_link(__MODULE__, args,
       hibernate_after: 500,
-      name: {:via, Registry, {EntiaWorld.Registry, {world.db, address}}}
+      name: via(world, address)
     )
   end
 
