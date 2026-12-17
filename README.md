@@ -1,6 +1,8 @@
 # EntiaWorld
 
-**TODO: Add description**
+Motore Elixir per simulazioni persistenti basate su attori OTP ed EntiaDB.
+
+[Architettura proposta, ciclo di vita e piano di implementazione](docs/architettura.md)
 
 ## Installation
 
