@@ -1,5 +1,3 @@
-Code.require_file("../examples/mining/load.exs", __DIR__)
-
 defmodule EntiaWorld.MiningTest do
   use ExUnit.Case, async: true
   alias EntiaWorld.{Actor, World}

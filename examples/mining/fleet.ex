@@ -1,6 +1,6 @@
 defmodule Mining.Fleet do
   use EntiaWorld.Actor, type: :fleet
-  ability Mining.Position
+  ability Examples.Position
   field :capacity, :integer, default: 2, min: 1
   field :cargo, :integer, default: 0, min: 0
   field :stock, :integer, default: 0, min: 0

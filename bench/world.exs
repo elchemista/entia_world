@@ -1,10 +1,7 @@
-Code.require_file("agent.ex", __DIR__)
-Code.require_file("scene.ex", __DIR__)
-
 alias EntiaWorld.{Actor, World}
 count = System.argv() |> List.first("500") |> String.to_integer()
 background = System.argv() |> Enum.at(1, "0") |> String.to_integer()
-dir = Path.join(System.tmp_dir!(), "ew-#{Base.url_encode64(:crypto.strong_rand_bytes(12))}")
+dir = Examples.tmp_dir!()
 
 {:ok, world} =
   EntiaWorld.create(Bench.Scene,

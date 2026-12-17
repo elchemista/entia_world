@@ -1,4 +1,4 @@
-defmodule Mining.Position do
+defmodule Examples.Position do
   use EntiaWorld.Ability
 
   field :x, :number, default: 0

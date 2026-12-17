@@ -1,11 +1,8 @@
-Code.require_file("mining/load.exs", __DIR__)
-
 alias EntiaWorld.{Actor, World}
 
 count = System.argv() |> List.first("500") |> String.to_integer()
 
-path =
-  Path.join(System.tmp_dir!(), "ew-mining-#{Base.url_encode64(:crypto.strong_rand_bytes(12))}")
+path = Examples.tmp_dir!()
 
 opts = [path: Path.join(path, "game.redb"), id: "demo", persistence: {:buffered, 25}]
 {:ok, world} = EntiaWorld.create(Mining.Universe, opts)

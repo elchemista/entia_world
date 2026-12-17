@@ -1,6 +1,6 @@
 defmodule Mining.Asteroid do
   use EntiaWorld.Actor, type: :asteroid
-  ability Mining.Position
+  ability Examples.Position
   field :ore, :integer, min: 0, required: true
   # This example knows the participating fleet count. Answer every reservation
   # even if it gets zero ore. Removal cancels any remaining mailbox entries.

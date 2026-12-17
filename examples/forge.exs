@@ -1,9 +1,7 @@
-for name <- ~w(player forge realm), do: Code.require_file("forge/#{name}.ex", __DIR__)
-
 alias EntiaWorld.{Actor, World}
 alias Ironvale.{Forge, Player, Realm}
 
-dir = Path.join(System.tmp_dir!(), "ironvale-#{Base.url_encode64(:crypto.strong_rand_bytes(12))}")
+dir = Examples.tmp_dir!()
 opts = [id: "ironvale", path: Path.join(dir, "realm.redb"), projection: [:x, :y, :iron]]
 
 try do

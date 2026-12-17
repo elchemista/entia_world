@@ -7,7 +7,7 @@ defmodule EntiaWorld.MixProject do
       version: "0.1.0",
       elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
-      elixirc_paths: if(Mix.env() == :test, do: ["lib", "test/support"], else: ["lib"]),
+      elixirc_paths: elixirc_paths(Mix.env()),
       aliases: [precommit: ["format --check-formatted", "compile --warnings-as-errors", "test"]],
       deps: deps()
     ]
@@ -18,6 +18,10 @@ defmodule EntiaWorld.MixProject do
   def application do
     [extra_applications: [:logger, :crypto], mod: {EntiaWorld.Application, []}]
   end
+
+  defp elixirc_paths(:dev), do: ["lib", "examples", "bench"]
+  defp elixirc_paths(:test), do: ["test/support" | elixirc_paths(:dev)]
+  defp elixirc_paths(_), do: ["lib"]
 
   defp deps do
     [{:entia_db, github: "elchemista/entia_db", branch: "master"}]
