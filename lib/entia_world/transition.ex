@@ -18,6 +18,8 @@ defmodule EntiaWorld.Transition do
     :kind,
     :name,
     :from,
+    :target,
+    :scene,
     :local,
     :removal,
     opts: [],
@@ -27,6 +29,33 @@ defmodule EntiaWorld.Transition do
 
   @type t :: %__MODULE__{}
   @type result :: t() | {:ok, t()} | {:error, term()}
+
+  @doc "Calculate a metric against the current proposal, without persisting derived bonuses."
+  def stat(ctx, name) do
+    spec = EntiaWorld.Actor.definition(ctx)
+    base = ctx.state[name]
+
+    with true <- is_number(base),
+         {:ok, effects} <- nearby_effects(ctx, spec) do
+      items = EntiaWorld.Inventory.modifiers(ctx, spec.abilities)
+      value = EntiaWorld.Effect.modify(items ++ effects, name, base)
+      {:ok, bound(value, Map.get(spec.metrics, name, []))}
+    else
+      false -> {:error, :unknown_metric}
+      error -> error
+    end
+  end
+
+  defp bound(value, opts) do
+    value = if opts[:min], do: max(value, opts[:min]), else: value
+    if opts[:max], do: min(value, opts[:max]), else: value
+  end
+
+  defp nearby_effects(_, %{reactions: []}), do: {:ok, []}
+  defp nearby_effects(ctx, _), do: EntiaWorld.World.effects(ctx)
+
+  @doc "Archive the final public projection and its artwork with this commit."
+  def capture(ctx, fields) when is_list(fields), do: %{ctx | scene: fields}
 
   @doc "Resolve nearby influences at the proposed position and run declared callbacks once."
   def apply_effects(ctx), do: EntiaWorld.Effect.react(ctx)

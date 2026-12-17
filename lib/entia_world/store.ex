@@ -18,6 +18,7 @@ defmodule EntiaWorld.Store do
     metadata = DB.object(:ew_world, id)
 
     with :ok <- persistent({schema, opts}),
+         {:ok, catalog} <- EntiaWorld.Catalog.open(schema),
          {:ok, [row], _} <- DB.fetch(db, [metadata]),
          {:ok, settings} <- settings(row, schema, id, opts),
          :ok <- check_ruleset(schema, settings.ruleset),
@@ -28,6 +29,7 @@ defmodule EntiaWorld.Store do
       {:ok,
        %World{
          db: db,
+         catalog: catalog,
          id: id,
          module: module,
          selector: selector,
@@ -77,6 +79,9 @@ defmodule EntiaWorld.Store do
       stored.cell_size != schema.cell_size ->
         {:error, :grid_changed}
 
+      removed_keys?(Map.get(stored, :items, %{}), schema.items) ->
+        {:error, :missing_item}
+
       true ->
         Enum.find_value(stored.actors, {:ok, settings}, fn {type, old} ->
           schema_error(type, old, schema.actors[type])
@@ -84,10 +89,15 @@ defmodule EntiaWorld.Store do
     end
   end
 
+  defp removed_keys?(old, new), do: Enum.any?(Map.keys(old), &(not Map.has_key?(new, &1)))
+
   defp schema_error(type, _, nil), do: {:error, {:missing_actor, type}}
 
   defp schema_error(type, old, new) do
     cond do
+      removed_keys?(Map.get(old, :variants, %{}), new.variants) ->
+        {:error, {:missing_variant, type}}
+
       new.version < old.version ->
         {:error, {:actor_downgrade, type}}
 
@@ -188,12 +198,41 @@ defmodule EntiaWorld.Store do
 
   def commit(actor, ctx, authority, message) do
     object = DB.object(actor.type, actor.id)
-    checks = [{:expect, object, actor.revision}]
+    checks = [{:expect, object, actor.revision} | target_check(ctx.target, object)]
     ack = if message, do: [{:ack, message}], else: []
     writes = changes(actor, ctx, object)
 
     outbox = Enum.reverse(ctx.outbox) |> Enum.map(&operation(&1, Actor.address(actor)))
-    DB.write(authority, checks ++ ack ++ writes ++ outbox)
+    ops = checks ++ ack ++ writes ++ outbox ++ history(actor, ctx)
+
+    with {:ok, rev} <- DB.write(authority, ops) do
+      EntiaWorld.Subscriber.notify(actor, ctx, rev)
+      {:ok, rev}
+    end
+  end
+
+  defp history(_, %{scene: nil}), do: []
+
+  defp history(actor, ctx) do
+    art = World.presentation(actor.world, actor.type, ctx.state[:variant])
+    scene = %{at: ctx.now, art: art, actor: EntiaWorld.Query.project(ctx, ctx.scene)}
+    [{:append, :ew_scene_history, %{scene: DB.etf(scene)}}]
+  end
+
+  def scene(world, revision) do
+    case DB.get(world.db, DB.object(:ew_scene_history, revision)) do
+      {:ok, %{"scene" => data}} -> {:ok, decode(data)}
+      {:error, %DB.Error{code: :not_found}} -> {:error, :not_found}
+      error -> error
+    end
+  end
+
+  # The actor that was checked must still be at the observed revision on commit.
+  defp target_check(nil, _), do: []
+
+  defp target_check(target, object) do
+    key = DB.object(target.type, target.id)
+    if key == object, do: [], else: [{:expect, key, target.revision}]
   end
 
   defp gone(actor), do: DB.object("ew_gone_#{actor.type}", actor.id)

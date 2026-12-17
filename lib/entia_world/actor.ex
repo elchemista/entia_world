@@ -51,6 +51,7 @@ defmodule EntiaWorld.Actor do
     quote do
       @behaviour EntiaWorld.Actor
       use EntiaWorld.Definition
+      use EntiaWorld.Assets
 
       import EntiaWorld.Actor,
         only: [
@@ -59,18 +60,13 @@ defmodule EntiaWorld.Actor do
           runtime: 1,
           runtime: 2,
           belongs_to: 1,
-          has_many: 1,
-          visual: 1,
-          model: 1,
-          sprite: 1,
-          animation: 2,
-          sound: 2
+          has_many: 1
         ]
 
       @actor_type Keyword.fetch!(unquote(opts), :type)
       @actor_version Keyword.get(unquote(opts), :version, 1)
       @runtime {:on_demand, 30_000}
-      for key <- [:abilities, :relations, :visuals] do
+      for key <- [:abilities, :relations] do
         Module.register_attribute(__MODULE__, key, accumulate: true)
       end
 
@@ -88,14 +84,6 @@ defmodule EntiaWorld.Actor do
 
   defmacro belongs_to(type), do: quote(do: @relations({:belongs_to, unquote(type)}))
   defmacro has_many(type), do: quote(do: @relations({:has_many, unquote(type)}))
-  defmacro visual(do: block), do: block
-  defmacro model(path), do: quote(do: @visuals({:model, unquote(path)}))
-  defmacro sprite(path), do: quote(do: @visuals({:sprite, unquote(path)}))
-
-  defmacro animation(name, path),
-    do: quote(do: @visuals({:animation, unquote(name), unquote(path)}))
-
-  defmacro sound(name, path), do: quote(do: @visuals({:sound, unquote(name), unquote(path)}))
 
   defmacro __before_compile__(%{module: mod}) do
     spec = Definition.actor(mod)
@@ -166,6 +154,21 @@ defmodule EntiaWorld.Actor do
     Runtime.call(actor, {:command, name, Map.new(params), opts[:as]})
   end
 
+  @doc "Read an effective metric from current state, equipment, active items and spatial effects."
+  @spec stat(t(), atom()) :: EntiaWorld.result(number())
+  def stat(actor, name) do
+    with {:ok, current} <- reload(actor) do
+      Transition.stat(Engine.context(current, nil), name)
+    end
+  end
+
+  @spec use_item(t(), atom(), keyword()) :: response()
+  def use_item(actor, item, opts \\ []), do: command(actor, :use_item, %{item: item}, opts)
+  @spec equip(t(), atom(), keyword()) :: response()
+  def equip(actor, item, opts \\ []), do: command(actor, :equip, %{item: item}, opts)
+  @spec unequip(t(), atom(), keyword()) :: response()
+  def unequip(actor, slot, opts \\ []), do: command(actor, :unequip, %{slot: slot}, opts)
+
   @spec start_mission(t(), atom(), params(), keyword()) :: response()
   def start_mission(actor, name, params \\ %{}, opts \\ []) do
     Runtime.call(actor, {:start, name, Map.new(params), opts[:as]})
@@ -175,6 +178,13 @@ defmodule EntiaWorld.Actor do
   def simulate(actor, name, params \\ %{}, opts \\ []) do
     with {:ok, current} <- reload(actor) do
       Engine.prepare(current, {:command, name, Map.new(params), opts[:as]}, nil, opts[:now])
+    end
+  end
+
+  @spec simulate_mission(t(), atom(), params(), keyword()) :: EntiaWorld.result(Transition.t())
+  def simulate_mission(actor, name, params \\ %{}, opts \\ []) do
+    with {:ok, current} <- reload(actor) do
+      Engine.prepare(current, {:start, name, Map.new(params), opts[:as]}, nil, opts[:now])
     end
   end
 

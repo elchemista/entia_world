@@ -63,25 +63,64 @@ defmodule EntiaWorld.Query do
   end
 
   def observe(world, opts) do
-    fields = Keyword.get(opts, :fields, [:x, :y])
-    policy = World.definition(world).visibility
+    with {:ok, window} <- window(world, opts), do: rows(world, opts, window)
+  end
+
+  def window(world, opts) do
+    spec = World.definition(world)
+    policy = if spec.sensors == [], do: spec.visibility, else: :sensors
 
     with {:ok, address} <- observer(world, opts[:as]),
          {:ok, viewer} <- viewer(world, address, policy),
-         %{x: x, y: y} <- viewer.state do
-      # Policies can depend on private, authoritative state. Never make an
-      # authorization decision from a potentially delayed display projection.
-      view = if is_nil(policy) and !opts[:fresh], do: projection(world, fields)
-      visible? = fn actor -> is_nil(policy) or policy.visible?(viewer, actor) end
-
-      with {:ok, actors} <- around(world, {x, y}, opts, view, visible?) do
-        {:ok, Enum.map(actors, &project(&1, fields))}
-      end
+         %{x: x, y: y} when is_number(x) and is_number(y) <- viewer.state,
+         {:ok, radius} <- observation_radius(spec.sensors, viewer, opts[:radius]),
+         {:ok, cells} <- Grid.cells(world.selector, x, y, radius, @max_cells) do
+      {:ok, %{viewer: viewer, point: {x, y}, radius: radius, cells: cells, address: address}}
     else
       {:error, _} = error -> error
       _ -> {:error, :no_position}
     end
   end
+
+  def rows(world, opts, window) do
+    fields = Keyword.get(opts, :fields, [:x, :y])
+    policy = World.definition(world).visibility
+    view = if is_nil(policy) and !opts[:fresh], do: projection(world, fields)
+
+    visible = fn actor ->
+      distance2(actor.state, window.point) <= window.radius * window.radius and
+        (is_nil(policy) or policy.visible?(window.viewer, actor))
+    end
+
+    with {:ok, actors} <- select(world, window.cells, opts, view, visible) do
+      {:ok, Enum.map(actors, &project(&1, fields))}
+    end
+  end
+
+  def visible?(viewer, target) do
+    spec = World.definition(viewer.world)
+
+    (is_nil(spec.visibility) or spec.visibility.visible?(viewer, target)) and
+      Enum.all?(spec.sensors, &in_range?(viewer, target, &1.radius(viewer)))
+  end
+
+  def in_range?(%{state: %{x: x, y: y}}, target, r)
+      when is_number(x) and is_number(y) and is_number(r) and r >= 0,
+      do: distance2(target.state, {x, y}) <= r * r
+
+  def in_range?(_, _, _), do: false
+
+  defp observation_radius(sensors, viewer, requested)
+       when is_number(requested) and requested >= 0 do
+    Enum.reduce_while(sensors, {:ok, requested}, fn sensor, {:ok, radius} ->
+      case sensor.radius(viewer) do
+        r when is_number(r) and r >= 0 -> {:cont, {:ok, min(radius, r)}}
+        _ -> {:halt, {:error, :invalid_radius}}
+      end
+    end)
+  end
+
+  defp observation_radius(_, _, _), do: {:error, :invalid_radius}
 
   defp viewer(world, {type, id}, nil) do
     with :ok <- known_type(world, type),
@@ -165,12 +204,12 @@ defmodule EntiaWorld.Query do
     end
   end
 
-  defp observer(world, %Actor{world: world} = actor), do: {:ok, Actor.address(actor)}
+  def observer(world, %Actor{world: world} = actor), do: {:ok, Actor.address(actor)}
 
-  defp observer(_, {type, _} = address) when is_atom(type) and not is_nil(type),
+  def observer(_, {type, _} = address) when is_atom(type) and not is_nil(type),
     do: {:ok, address}
 
-  defp observer(_, _), do: {:error, :invalid_observer}
+  def observer(_, _), do: {:error, :invalid_observer}
 
   defp public_fields(spec, fields) do
     for {name, {_, opts}} <- spec.fields,
@@ -178,7 +217,7 @@ defmodule EntiaWorld.Query do
         do: name
   end
 
-  defp project(actor, fields) do
+  def project(actor, fields) do
     public = public_fields(Actor.definition(actor), fields)
     Map.merge(Map.take(actor.state, public), %{type: actor.type, id: actor.id})
   end
@@ -195,9 +234,9 @@ defmodule EntiaWorld.Query do
     end
   end
 
-  defp known_type(_, nil), do: :ok
+  def known_type(_, nil), do: :ok
 
-  defp known_type(world, type) do
+  def known_type(world, type) do
     if Map.has_key?(World.definition(world).actors, type), do: :ok, else: {:error, :unknown_actor}
   end
 

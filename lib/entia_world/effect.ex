@@ -32,16 +32,23 @@ defmodule EntiaWorld.Effect do
     unless is_integer(priority), do: raise(ArgumentError, "effect priority must be an integer")
     if targets != :all, do: Enum.each(targets, &Definition.identifier!/1)
 
-    for {key, op, value} <- modifiers do
-      unless is_atom(key) and (op == :set or (op in [:add, :multiply] and is_number(value))),
-        do: raise(ArgumentError, "invalid modifier #{inspect({key, op, value})}")
-    end
+    validate_modifiers!(modifiers)
 
     spec = %{targets: targets, modifiers: modifiers, priority: priority}
 
     quote do
       def __effect__, do: unquote(Macro.escape(spec))
     end
+  end
+
+  @doc false
+  def validate_modifiers!(modifiers) do
+    for {key, op, value} <- modifiers do
+      unless is_atom(key) and (op == :set or (op in [:add, :multiply] and is_number(value))),
+        do: raise(ArgumentError, "invalid modifier #{inspect({key, op, value})}")
+    end
+
+    modifiers
   end
 
   defp definition!(name) when is_atom(name) do

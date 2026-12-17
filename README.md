@@ -110,6 +110,31 @@ A resident hibernates between orders. If its process crashes, OTP starts a repla
 
 [Empire example](examples/realm.exs) · [Compose actors, laws and effects](docs/guide.md#build-a-world-from-extensions)
 
+## One scout, two speeds
+
+A grove appears the first time a player explores a cell. It slows anyone who reacts to shade, even while the grove has **no running process**.
+
+```elixir
+{:ok, [grove]} = World.populate(world, {0, 0})
+{:ok, scout} = World.create_actor(world, Woodland.Ranger, id: "Ada", variant: :scout)
+
+:ok = Actor.equip(scout, :boots)
+:ok = Actor.use_item(scout, :tonic)
+{:ok, 12.0} = Actor.stat(scout, :speed)    # (12 + 4) × 1.5 × 0.5 in the shade
+
+{:ok, actions} = World.interactions(scout, grove)
+# Gather herbs or inspect the grove. A UI and an AI agent can use the same menu.
+:ok = Actor.start_mission(scout, :gather, target: Actor.address(grove))
+
+# After gathering, step outside the grove.
+:ok = Actor.command(scout, :walk, x: 16)
+{:ok, 24.0} = Actor.stat(scout, :speed)
+```
+
+The [scout variant](examples/woodland/ranger.ex) defines its starting gear and sprite together. Fetch `World.assets(world)` once, then use `World.watch` to follow the scout and send only visible changes to the client.
+
+Run `mix run examples/woodland.exs` or [build a content pack](docs/content.md).
+
 ## Try it
 
 Run the duel twice from a checkout. Only the shrine’s position changes.

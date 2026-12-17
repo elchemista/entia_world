@@ -4,10 +4,10 @@ defmodule EntiaWorld.Engine do
 
   def create(world, type, id, attrs) do
     spec = World.definition!(world, type)
-    state = Map.merge(Definition.defaults(spec.fields), attrs)
-    actor = %Actor{world: world, type: type, id: id, version: spec.version, state: state}
 
-    with {:ok, ctx} <- prepare(actor, {:create, :create, attrs, nil}, nil),
+    with {:ok, state} <- Definition.initial(spec, attrs),
+         actor = %Actor{world: world, type: type, id: id, version: spec.version, state: state},
+         {:ok, ctx} <- prepare(actor, {:create, :create, attrs, nil}, nil),
          {:ok, rev} <- Store.commit(actor, ctx, world.db, nil) do
       {:ok, %{actor | revision: rev, state: ctx.state, mission: ctx.mission}}
     else
@@ -81,6 +81,7 @@ defmodule EntiaWorld.Engine do
     laws = spec.laws ++ World.laws(actor.world)
 
     with :ok <- permitted(actor, ctx),
+         {:ok, ctx} <- EntiaWorld.Interaction.prepare(actor, ctx, payload, spec.interactions),
          {:ok, proposal} <- Transition.normalize(dispatch(spec, ctx, payload)),
          {:ok, proposal} <- transform(laws, proposal),
          {:ok, proposal} <- removal(spec.module, proposal),
@@ -102,7 +103,10 @@ defmodule EntiaWorld.Engine do
         {:error, :unknown_command}
 
       {module, fun, opts} ->
-        with :ok <- Definition.validate_params(opts[:params], params) do
+        fields = opts[:params]
+        fields = if ctx.target && fields, do: Keyword.put(fields, :target, :address), else: fields
+
+        with :ok <- Definition.validate_params(fields, params) do
           apply(module, fun, [
             ctx.name,
             params,
@@ -142,6 +146,10 @@ defmodule EntiaWorld.Engine do
       do: mod.handle_info(info, ctx),
       else: {:error, :unexpected_info}
   end
+
+  defp dispatch(%{abilities: abilities}, %{kind: :event, name: :ew_expire_item} = ctx, payload)
+       when is_map_key(abilities, EntiaWorld.Inventory),
+       do: EntiaWorld.Inventory.expire(payload, ctx)
 
   defp dispatch(%{module: mod}, ctx, payload) do
     fun = if ctx.kind == :event, do: :handle_event, else: :handle_message
@@ -184,8 +192,9 @@ defmodule EntiaWorld.Engine do
   end
 
   defp validate(spec, world, ctx, laws) do
-    with :ok <- Definition.validate(spec.fields, ctx.state),
-         true <- Store.data?({ctx.changes, ctx.mission, ctx.outbox, ctx.removal}),
+    with :ok <- check_variant(spec, ctx),
+         :ok <- Definition.validate(spec.fields, ctx.state),
+         true <- Store.data?({ctx.changes, ctx.mission, ctx.outbox, ctx.removal, ctx.scene}),
          :ok <- Store.validate_outbox(world, ctx.outbox) do
       Enum.reduce_while(laws, :ok, fn law, _ -> check_law(law, ctx) end)
     else
@@ -193,6 +202,12 @@ defmodule EntiaWorld.Engine do
       error -> error
     end
   end
+
+  defp check_variant(%{variants: variants}, ctx) when map_size(variants) > 0 do
+    if ctx.before[:variant] == ctx.state[:variant], do: :ok, else: {:error, :immutable_variant}
+  end
+
+  defp check_variant(_, _), do: :ok
 
   defp check_law({module, opts}, ctx) do
     result =

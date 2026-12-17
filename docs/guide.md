@@ -72,6 +72,8 @@ To retire a type, stop spawning it and remove its instances as needed. Keep its 
 
 ## Build a world from extensions
 
+[Build a woodland adventure](content.md) with variants, artwork, gear, contextual missions, generated cells and a moving view. The same extension can also register catalogs, event subscribers and recovery checks.
+
 [Realm.Trade](../examples/realm/trade.ex) bundles the empire and market. Add it to a world with one declaration. The compiler gathers the abilities, traits, commands, missions, effects and laws from those actors.
 
 ```elixir

@@ -12,6 +12,7 @@ defmodule EntiaWorld.World do
     :seed,
     :module,
     :ruleset,
+    :catalog,
     :db,
     :selector,
     :supervisor,
@@ -24,6 +25,7 @@ defmodule EntiaWorld.World do
           id: EntiaDB.key(),
           module: module(),
           ruleset: atom() | nil,
+          catalog: :ets.tid() | nil,
           db: EntiaDB.db(),
           selector: Grid.t(),
           supervisor: pid() | nil,
@@ -56,25 +58,24 @@ defmodule EntiaWorld.World do
   defmacro visibility(mod), do: quote(do: @visibility(unquote(mod)))
 
   defmacro __before_compile__(%{module: mod}) do
-    types =
-      for module <- Definition.list(mod, :actors) do
-        spec = Code.ensure_compiled!(module).__actor__()
-        {spec.type, module}
-      end
-
-    if types == [], do: raise(ArgumentError, "world requires an actor type")
+    actors = actor_types!(mod)
     grid = Module.get_attribute(mod, :grid)
     if grid && not (is_number(grid) and grid > 0), do: raise(ArgumentError, "invalid cell size")
     visibility = Module.get_attribute(mod, :visibility)
     if visibility, do: Definition.callback!(visibility, :visible?, 2)
 
-    actors = Definition.unique!(types, :actor)
     laws = Definition.list(mod, :laws)
     check_laws!(laws, actors)
 
     profiles = Enum.map(Definition.list(mod, :rulesets), &ruleset_spec!(&1, actors))
 
     spec = %{
+      catalogs: EntiaWorld.Catalog.compile!(mod),
+      items: items!(mod),
+      placements: EntiaWorld.Placement.check!(plugins!(mod, :placements, :place, 2)),
+      sensors: plugins!(mod, :sensors, :radius, 1),
+      subscribers: EntiaWorld.Subscriber.index!(plugins!(mod, :subscribers, :handle_event, 3)),
+      recovery_checks: plugins!(mod, :recovery_checks, :scan, 2),
       actors: actors,
       extensions: Definition.list(mod, :extensions),
       rulesets: Definition.unique!(profiles, :ruleset),
@@ -86,9 +87,41 @@ defmodule EntiaWorld.World do
 
     Definition.check_relations!(spec.actors)
 
+    manifest = EntiaWorld.Assets.manifest(actors, spec.items)
+
     quote do
       def __world__, do: unquote(Macro.escape(spec))
+      def __assets__, do: unquote(Macro.escape(manifest))
     end
+  end
+
+  defp actor_types!(mod) do
+    types =
+      for module <- Definition.list(mod, :actors) do
+        spec = Code.ensure_compiled!(module).__actor__()
+        {spec.type, module}
+      end
+
+    if types == [], do: raise(ArgumentError, "world requires an actor type")
+    Definition.unique!(types, :actor)
+  end
+
+  defp items!(mod) do
+    items =
+      for module <- Definition.list(mod, :items) do
+        Definition.callback!(module, :__item__, 0)
+        item = module.__item__()
+        {item.key, item}
+      end
+
+    Definition.unique!(items, :item)
+  end
+
+  defp plugins!(mod, group, callback, arity) do
+    modules = Definition.list(mod, group)
+    for module <- modules, do: Definition.callback!(module, callback, arity)
+    Definition.unique!(Enum.map(modules, &{&1, true}), group)
+    modules
   end
 
   defp ruleset_spec!({name, opts}, actors) do
@@ -131,6 +164,51 @@ defmodule EntiaWorld.World do
     profile = Map.fetch!(definition(world).rulesets, world.ruleset)
     if type in profile.allow, do: :ok, else: {:error, :actor_not_allowed}
   end
+
+  @doc "Shared public art and presentation metadata with a deterministic content version."
+  @spec assets(t()) :: map()
+  def assets(world) do
+    manifest = world.module.__assets__()
+
+    if world.ruleset do
+      allowed = definition(world).rulesets[world.ruleset].allow
+
+      EntiaWorld.Assets.version(%{
+        actors: Map.take(manifest.actors, allowed),
+        items: manifest.items
+      })
+    else
+      manifest
+    end
+  end
+
+  @spec presentation(t(), atom(), atom() | nil) :: map() | nil
+  def presentation(world, type, variant \\ nil) do
+    with :ok <- permitted?(world, type),
+         %{variants: variants} = art <- world.module.__assets__().actors[type] do
+      if variant, do: variants[variant], else: Map.delete(art, :variants)
+    else
+      _ -> nil
+    end
+  end
+
+  @spec catalog(t(), atom()) :: [map()]
+  defdelegate catalog(world, kind), to: EntiaWorld.Catalog, as: :list
+  @spec lookup(t(), atom(), String.t()) :: {:ok, module()} | :error
+  defdelegate lookup(world, kind, key), to: EntiaWorld.Catalog, as: :fetch
+
+  @doc "Generate a cell by integer grid coordinates. Returns only newly created actors."
+  @spec populate(t(), {integer(), integer()}) :: EntiaWorld.result([Actor.t()])
+  defdelegate populate(world, cell), to: EntiaWorld.Placement
+
+  @doc "Apply up to the supplied number of repair commands from registered checks."
+  @spec recover(t(), pos_integer()) ::
+          [{Actor.address(), Actor.response()}] | {:error, :invalid_limit}
+  def recover(world, limit \\ 100), do: EntiaWorld.Recovery.run(world, limit)
+
+  @doc "Read a historical scene captured atomically at the given commit revision."
+  @spec scene(t(), EntiaDB.revision()) :: EntiaWorld.result(map())
+  defdelegate scene(world, revision), to: EntiaWorld.Store
 
   def definition(world), do: world.module.__world__()
   def definition!(world, type), do: Map.fetch!(definition(world).actors, type).__actor__()
@@ -184,11 +262,29 @@ defmodule EntiaWorld.World do
     end
   end
 
+  @doc "List permitted contextual commands and missions against a visible target."
+  @spec interactions(Actor.t(), Actor.t() | Actor.address(), keyword()) ::
+          EntiaWorld.result([map()])
+  def interactions(actor, target, opts \\ []),
+    do: EntiaWorld.Interaction.list(actor, target, opts)
+
   @spec find(t(), keyword()) :: EntiaWorld.result([Actor.t()])
   def find(world, opts \\ []), do: Query.find(world, opts)
 
   @spec nearby(t(), {number(), number()}, keyword()) :: EntiaWorld.result([Actor.t()])
   def nearby(world, point, opts), do: Query.nearby(world, point, opts)
+
+  @doc "Watch a moving area in the calling process. Only send the resulting public events to clients."
+  @spec watch(t(), keyword()) :: EntiaWorld.result(EntiaWorld.Observer.t())
+  defdelegate watch(world, opts), to: EntiaWorld.Observer, as: :open
+
+  @spec handle_watch(EntiaWorld.Observer.t(), term()) ::
+          {:ok, EntiaWorld.Observer.t(), [EntiaWorld.Observer.event()]}
+          | :ignore
+          | {:error, term()}
+  defdelegate handle_watch(view, message), to: EntiaWorld.Observer, as: :handle
+  @spec unwatch(EntiaWorld.Observer.t()) :: :ok
+  defdelegate unwatch(view), to: EntiaWorld.Observer, as: :close
 
   @spec observe(t(), keyword()) :: EntiaWorld.result([map()])
   def observe(world, opts), do: Query.observe(world, opts)

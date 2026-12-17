@@ -1,17 +1,25 @@
 defmodule EntiaWorld.Definition do
   @moduledoc false
 
-  @types ~w(integer float number boolean string atom map list id vector2)a
+  @types ~w(integer float number boolean string atom map list id vector2 address)a
   @reserved ~w(id type version revision mission world_id ew_version ew_mission)a
 
   defmacro __using__(_) do
     quote do
-      import EntiaWorld.Definition
+      import EntiaWorld.Definition, only: :macros
       import EntiaWorld.Transition
 
-      for name <- [:fields, :commands, :laws, :traits, :missions, :emitters, :reactions] do
+      for name <- [:fields, :commands, :laws, :traits, :missions, :emitters, :reactions, :metrics] do
         Module.register_attribute(__MODULE__, name, accumulate: true)
       end
+    end
+  end
+
+  defmacro metric(name, opts \\ []) do
+    quote do
+      opts = Keyword.validate!(unquote(opts), [:default, :min, :max, :public])
+      @metrics {unquote(name), opts}
+      field(unquote(name), :number, opts)
     end
   end
 
@@ -79,6 +87,7 @@ defmodule EntiaWorld.Definition do
       commands: Enum.map(list(mod, :commands), &command_spec!(mod, &1)),
       laws: list(mod, :laws),
       traits: list(mod, :traits),
+      metrics: list(mod, :metrics),
       missions: list(mod, :missions),
       emits: list(mod, :emitters),
       reactions: EntiaWorld.Effect.reactions!(mod, list(mod, :reactions))
@@ -127,6 +136,8 @@ defmodule EntiaWorld.Definition do
       end
 
     fields = unique!(references ++ Enum.flat_map(components, & &1.fields), :field)
+    art = EntiaWorld.Assets.compile!(mod, fields)
+    fields = variant_field!(fields, art.variants)
     commands = unique!(Enum.flat_map(components, & &1.commands), :command)
 
     for part <- parts, field <- part.requires, not Map.has_key?(fields, field) do
@@ -159,13 +170,42 @@ defmodule EntiaWorld.Definition do
       laws: laws,
       traits: traits,
       missions: missions,
+      interactions: EntiaWorld.Interaction.compile!(commands, missions),
       relations: relations,
-      visual: list(mod, :visuals),
+      visual: art.visual,
+      art: art.art,
+      variants: art.variants,
+      metrics: unique!(Enum.flat_map(components, & &1.metrics), :metric),
       emits: emits,
       reactions: reactions,
       mode: mode,
       idle_timeout: timeout
     }
+  end
+
+  defp variant_field!(fields, variants) when map_size(variants) == 0, do: fields
+
+  defp variant_field!(fields, _) do
+    if Map.has_key?(fields, :variant), do: raise(ArgumentError, "duplicate field :variant")
+    Map.put(fields, :variant, {:atom, []})
+  end
+
+  def initial(spec, attrs) do
+    defaults = defaults(spec.fields)
+
+    case Map.get(attrs, :variant) do
+      nil ->
+        {:ok, Map.merge(defaults, attrs)}
+
+      _ when map_size(spec.variants) == 0 ->
+        {:ok, Map.merge(defaults, attrs)}
+
+      key ->
+        case Map.fetch(spec.variants, key) do
+          {:ok, variant} -> {:ok, defaults |> Map.merge(variant.defaults) |> Map.merge(attrs)}
+          :error -> {:error, :unknown_variant}
+        end
+    end
   end
 
   defp runtime!(mod, commands, missions) do
@@ -243,6 +283,7 @@ defmodule EntiaWorld.Definition do
   defp matches?(:map, v), do: is_map(v)
   defp matches?(:list, v), do: is_list(v)
   defp matches?(:id, v), do: is_integer(v) or is_binary(v)
+  defp matches?(:address, {type, id}), do: is_atom(type) and matches?(:id, id)
   defp matches?(:vector2, {x, y}), do: is_number(x) and is_number(y)
   defp matches?(_, _), do: false
 end
