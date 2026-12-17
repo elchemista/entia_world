@@ -1,7 +1,7 @@
 # EntiaWorld — mondi persistenti e attori OTP
 
 Proposta di architettura, 17 dicembre 2026. Gli esempi Elixir ed EAL descrivono
-il contratto desiderato. Il progetto parte da un'applicazione Mix vuota.
+il contratto desiderato. Il [README](../README.md) descrive l’API implementata e le verifiche riproducibili.
 Per le funzioni già disponibili nel database fa fede la
 [guida di EntiaDB](https://github.com/elchemista/entia_db/blob/master/docs/guide.md).
 

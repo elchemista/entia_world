@@ -1,0 +1,233 @@
+defmodule EntiaWorld.Definition do
+  @moduledoc false
+
+  @types ~w(integer float number boolean string atom map list id vector2)a
+  @reserved ~w(id type version revision mission world_id ew_version ew_mission)a
+
+  defmacro __using__(_) do
+    quote do
+      import EntiaWorld.Definition
+      import EntiaWorld.Transition
+
+      for name <- [:fields, :commands, :laws] do
+        Module.register_attribute(__MODULE__, name, accumulate: true)
+      end
+    end
+  end
+
+  defmacro field(name, type, opts \\ []) do
+    quote do
+      @fields {unquote(name), unquote(type), unquote(opts)}
+    end
+  end
+
+  defmacro command(name, opts \\ []) do
+    quote do
+      @commands {unquote(name), unquote(opts)}
+    end
+  end
+
+  defmacro law(module, opts \\ []) do
+    quote do
+      @laws {unquote(module), unquote(opts)}
+    end
+  end
+
+  def list(mod, name), do: mod |> Module.get_attribute(name) |> Enum.reverse()
+
+  def unique!(items, kind) do
+    Enum.reduce(items, %{}, fn {name, value}, acc ->
+      if Map.has_key?(acc, name), do: raise(ArgumentError, "duplicate #{kind} #{inspect(name)}")
+      Map.put(acc, name, value)
+    end)
+  end
+
+  def identifier!(name) do
+    unless is_atom(name) and name not in [nil, true, false] and
+             Regex.match?(~r/^(?!ew_)[a-z][a-z0-9_]*$/, Atom.to_string(name)) do
+      raise ArgumentError, "invalid or reserved name #{inspect(name)}"
+    end
+
+    name
+  end
+
+  def version!(v) when is_integer(v) and v > 0, do: v
+  def version!(_), do: raise(ArgumentError, "version must be a positive integer")
+
+  def callback!(module, fun, arity) do
+    Code.ensure_compiled!(module)
+
+    unless function_exported?(module, fun, arity) do
+      raise ArgumentError, "missing #{inspect(module)}.#{fun}/#{arity}"
+    end
+  end
+
+  def laws!(mod) do
+    for {law, opts} <- list(mod, :laws) do
+      callback!(law, :validate, 2)
+      {law, opts}
+    end
+  end
+
+  def component(mod) do
+    fields =
+      for {name, type, opts} <- list(mod, :fields) do
+        if identifier!(name) in @reserved or type not in @types do
+          raise ArgumentError, "invalid field #{name} of type #{type}"
+        end
+
+        opts = Keyword.validate!(opts, [:required, :default, :min, :max, :in, :public])
+
+        if Keyword.has_key?(opts, :default) and not valid?(type, opts[:default], opts) do
+          raise ArgumentError, "invalid default for #{name}"
+        end
+
+        {name, {type, opts}}
+      end
+
+    commands =
+      for {name, opts} <- list(mod, :commands) do
+        fun = Keyword.get(opts, :with, :handle_command)
+
+        for {key, type} <- Keyword.get(opts, :params, []) do
+          unless is_atom(key) and type in @types,
+            do: raise(ArgumentError, "invalid parameter #{inspect(key)}")
+        end
+
+        unless Module.defines?(mod, {fun, 3}, :def) do
+          raise ArgumentError, "missing #{inspect(mod)}.#{fun}/3 for #{inspect(name)}"
+        end
+
+        {identifier!(name), {mod, fun, Keyword.delete(opts, :with)}}
+      end
+
+    %{fields: fields, commands: commands, laws: laws!(mod)}
+  end
+
+  def actor(mod) do
+    abilities = list(mod, :abilities)
+    options = unique!(abilities, :ability)
+    parts = for {ab, _} <- abilities, do: Code.ensure_compiled!(ab).__ability__()
+    components = [component(mod) | parts]
+    relations = list(mod, :relations)
+
+    references =
+      for {:belongs_to, type} <- relations do
+        {reference(identifier!(type)), {:id, []}}
+      end
+
+    fields = unique!(references ++ Enum.flat_map(components, & &1.fields), :field)
+    commands = unique!(Enum.flat_map(components, & &1.commands), :command)
+
+    for part <- parts, field <- part.requires, not Map.has_key?(fields, field) do
+      raise ArgumentError, "missing required field #{field} in #{inspect(mod)}"
+    end
+
+    missions = unique!(list(mod, :missions), :mission)
+
+    for {_, mission} <- missions do
+      callback!(mission, :start, 2)
+      callback!(mission, :handle_event, 3)
+    end
+
+    {mode, timeout} = Module.get_attribute(mod, :runtime)
+
+    unless mode in [:passive, :on_demand, :resident] and is_integer(timeout) and timeout > 0 do
+      raise ArgumentError, "invalid runtime in #{inspect(mod)}"
+    end
+
+    if mode == :passive and (map_size(commands) > 0 or map_size(missions) > 0) do
+      raise ArgumentError, "a passive actor cannot process commands or missions"
+    end
+
+    for {name, opts} <- list(mod, :emitters) do
+      unless is_number(opts[:radius]) and opts[:radius] >= 0 do
+        raise ArgumentError, "missing or invalid radius for #{name}"
+      end
+    end
+
+    %{
+      module: mod,
+      type: identifier!(Module.get_attribute(mod, :actor_type)),
+      version: version!(Module.get_attribute(mod, :actor_version)),
+      fields: fields,
+      commands: commands,
+      abilities: options,
+      laws: Enum.flat_map(components, & &1.laws),
+      missions: missions,
+      relations: relations,
+      visual: list(mod, :visuals),
+      emits: list(mod, :emitters),
+      reactions: list(mod, :reactions),
+      mode: mode,
+      idle_timeout: timeout
+    }
+  end
+
+  # Only called with types from the compiled catalog.
+  def reference(type), do: :"#{type}_id"
+
+  def check_relations!(actors) do
+    for {type, mod} <- actors, {kind, target} <- mod.__actor__().relations do
+      unless Map.has_key?(actors, target),
+        do: raise(ArgumentError, "unknown relation target #{target}")
+
+      if kind == :has_many and {:belongs_to, type} not in actors[target].__actor__().relations do
+        raise ArgumentError, "#{target} must declare belongs_to #{type}"
+      end
+    end
+  end
+
+  def defaults(fields) do
+    for {key, {_, opts}} <- fields,
+        Keyword.has_key?(opts, :default),
+        into: %{},
+        do: {key, opts[:default]}
+  end
+
+  def validate_params(nil, _), do: :ok
+
+  def validate_params(params, values) do
+    fields = Map.new(params, fn {key, type} -> {key, {type, [required: true]}} end)
+
+    case validate(fields, values) do
+      :ok -> :ok
+      {:error, {_, key}} -> {:error, {:invalid_param, key}}
+    end
+  end
+
+  def validate(fields, state) when is_map(state) do
+    case Map.keys(state) -- Map.keys(fields) do
+      [] ->
+        Enum.reduce_while(fields, :ok, fn {key, {type, opts}}, _ ->
+          if valid?(type, Map.get(state, key), opts),
+            do: {:cont, :ok},
+            else: {:halt, {:error, {:invalid_field, key}}}
+        end)
+
+      [key | _] ->
+        {:error, {:unknown_field, key}}
+    end
+  end
+
+  defp valid?(_, nil, opts), do: not Keyword.get(opts, :required, false)
+
+  defp valid?(type, value, opts) do
+    matches?(type, value) and
+      (is_nil(opts[:min]) or value >= opts[:min]) and
+      (is_nil(opts[:max]) or value <= opts[:max]) and
+      (is_nil(opts[:in]) or value in opts[:in])
+  end
+
+  defp matches?(:integer, v), do: is_integer(v)
+  defp matches?(:float, v), do: is_float(v)
+  defp matches?(:number, v), do: is_number(v)
+  defp matches?(:string, v), do: is_binary(v) and String.valid?(v)
+  defp matches?(:boolean, v), do: is_boolean(v)
+  defp matches?(:atom, v), do: is_atom(v)
+  defp matches?(:map, v), do: is_map(v)
+  defp matches?(:list, v), do: is_list(v)
+  defp matches?(:id, v), do: is_integer(v) or is_binary(v)
+  defp matches?(:vector2, {x, y}), do: is_number(x) and is_number(y)
+  defp matches?(_, _), do: false
+end

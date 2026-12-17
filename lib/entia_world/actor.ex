@@ -1,0 +1,145 @@
+defmodule EntiaWorld.Actor do
+  @moduledoc """
+  A versioned actor definition and a snapshot of one instance. The address
+  is `{type, id}` within a world. Commands always reload authoritative state.
+  A snapshot does not keep its actor running.
+  """
+  alias EntiaWorld.{Definition, Engine, Runtime, Store, Transition, World}
+
+  defstruct [:world, :type, :id, :revision, :version, :state, :mission, migrated: false]
+  @type t :: %__MODULE__{}
+  @type address :: {atom(), integer() | String.t()}
+
+  @callback handle_create(map(), Transition.t()) :: Transition.result()
+  @callback handle_activate(map(), Transition.t()) :: term()
+  @callback handle_command(atom(), map(), Transition.t()) :: Transition.result()
+  @callback handle_message(atom(), map(), Transition.t()) :: Transition.result()
+  @callback handle_event(atom(), map(), Transition.t()) :: Transition.result()
+  @callback handle_info(term(), Transition.t()) :: Transition.result()
+  @callback handle_idle(term()) :: :hibernate | :passivate | :wait
+  @callback handle_passivate(term()) :: term()
+  @callback handle_remove(term(), Transition.t()) :: Transition.result()
+  @callback authorize(atom(), term(), t()) :: :ok | {:error, term()}
+  @callback migrate(pos_integer(), map()) :: map()
+  @optional_callbacks handle_create: 2,
+                      handle_activate: 2,
+                      handle_command: 3,
+                      handle_message: 3,
+                      handle_event: 3,
+                      handle_info: 2,
+                      handle_idle: 1,
+                      handle_passivate: 1,
+                      handle_remove: 2,
+                      authorize: 3,
+                      migrate: 2
+
+  defmacro __using__(opts) do
+    quote do
+      @behaviour EntiaWorld.Actor
+      use EntiaWorld.Definition
+
+      import EntiaWorld.Actor,
+        only: [
+          ability: 1,
+          ability: 2,
+          mission: 2,
+          runtime: 1,
+          runtime: 2,
+          belongs_to: 1,
+          has_many: 1,
+          visual: 1,
+          model: 1,
+          sprite: 1,
+          animation: 2,
+          sound: 2,
+          emits: 2,
+          reacts_to: 1
+        ]
+
+      @actor_type Keyword.fetch!(unquote(opts), :type)
+      @actor_version Keyword.get(unquote(opts), :version, 1)
+      @runtime {:on_demand, 30_000}
+      for key <- [:abilities, :missions, :relations, :visuals, :emitters, :reactions] do
+        Module.register_attribute(__MODULE__, key, accumulate: true)
+      end
+
+      @before_compile EntiaWorld.Actor
+    end
+  end
+
+  defmacro ability(mod, opts \\ []), do: quote(do: @abilities({unquote(mod), unquote(opts)}))
+  defmacro mission(name, mod), do: quote(do: @missions({unquote(name), unquote(mod)}))
+
+  defmacro runtime(mode, opts \\ []) do
+    quote do
+      @runtime {unquote(mode), Keyword.get(unquote(opts), :idle_timeout, 30_000)}
+    end
+  end
+
+  defmacro belongs_to(type), do: quote(do: @relations({:belongs_to, unquote(type)}))
+  defmacro has_many(type), do: quote(do: @relations({:has_many, unquote(type)}))
+  defmacro visual(do: block), do: block
+  defmacro model(path), do: quote(do: @visuals({:model, unquote(path)}))
+  defmacro sprite(path), do: quote(do: @visuals({:sprite, unquote(path)}))
+
+  defmacro animation(name, path),
+    do: quote(do: @visuals({:animation, unquote(name), unquote(path)}))
+
+  defmacro sound(name, path), do: quote(do: @visuals({:sound, unquote(name), unquote(path)}))
+  defmacro emits(name, opts), do: quote(do: @emitters({unquote(name), unquote(opts)}))
+  defmacro reacts_to(name), do: quote(do: @reactions(unquote(name)))
+
+  defmacro __before_compile__(%{module: mod}) do
+    spec = Definition.actor(mod)
+
+    quote do
+      def __actor__, do: unquote(Macro.escape(spec))
+    end
+  end
+
+  def address(actor), do: {actor.type, actor.id}
+  def definition(actor), do: World.definition!(actor.world, actor.type)
+  def reload(actor), do: World.get(actor.world, address(actor))
+  def whereis(actor), do: Runtime.whereis(actor.world, address(actor))
+  def activate(actor), do: Runtime.activate(actor.world, address(actor))
+  def deactivate(actor), do: Runtime.deactivate(actor)
+
+  def subscribe(actor, opts \\ []),
+    do: EntiaDB.subscribe(actor.world.db, EntiaDB.object(actor.type, actor.id), opts)
+
+  def actions(actor, as \\ nil) do
+    for {name, {_, _, metadata}} <- definition(actor).commands,
+        Engine.authorize(actor, name, as) == :ok,
+        into: %{},
+        do: {name, metadata}
+  end
+
+  def missions(actor, as \\ nil) do
+    for name <- Map.keys(definition(actor).missions),
+        Engine.authorize(actor, name, as) == :ok,
+        do: name
+  end
+
+  def command(actor, name, params \\ %{}, opts \\ []) do
+    Runtime.call(actor, {:command, name, Map.new(params), opts[:as]})
+  end
+
+  def start_mission(actor, name, params \\ %{}, opts \\ []) do
+    Runtime.call(actor, {:start, name, Map.new(params), opts[:as]})
+  end
+
+  def simulate(actor, name, params \\ %{}, opts \\ []) do
+    with {:ok, current} <- reload(actor) do
+      Engine.prepare(current, {:command, name, Map.new(params), opts[:as]}, nil, opts[:now])
+    end
+  end
+
+  @doc "Queues durable work. Use deliver/5 inside a transition for atomic delivery."
+  def send(actor, name, payload \\ %{}, opts \\ []) do
+    Store.enqueue(actor, :message, name, Map.new(payload), opts)
+  end
+
+  def event(actor, name, payload \\ %{}, opts \\ []) do
+    Store.enqueue(actor, :event, name, Map.new(payload), opts)
+  end
+end

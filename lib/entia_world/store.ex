@@ -1,0 +1,266 @@
+defmodule EntiaWorld.Store do
+  @moduledoc false
+  alias EntiaDB, as: DB
+  alias EntiaWorld.{Actor, World}
+
+  def configure(db, module, id, opts) do
+    definition = module.__world__()
+    actors = Map.new(definition.actors, fn {type, mod} -> {type, mod.__actor__()} end)
+    schema = %{definition | actors: actors}
+    for {_, actor} <- actors, {_, mission} <- actor.missions, do: Code.ensure_loaded!(mission)
+    metadata = DB.object(:ew_world, id)
+
+    with :ok <- persistent({schema, opts}),
+         {:ok, [row], _} <- DB.fetch(db, [metadata]),
+         {:ok, settings} <- settings(row, schema, id, opts),
+         {:ok, _, _} <- DB.execute(db, declarations(schema, settings.persistence)),
+         {:ok, selector} <- DB.world(db, :ew_scene, id),
+         {:ok, _} <-
+           DB.write(db, [{:put, metadata, %{schema: DB.etf(schema), settings: DB.etf(settings)}}]) do
+      {:ok,
+       %World{
+         db: db,
+         id: id,
+         module: module,
+         selector: selector,
+         name: settings.name,
+         seed: settings.seed
+       }}
+    end
+  end
+
+  defp settings(nil, _, id, opts) do
+    settings = %{
+      name: Keyword.get(opts, :name, to_string(id)),
+      seed: Keyword.get(opts, :seed, 0),
+      persistence: Keyword.get(opts, :persistence, :durable)
+    }
+
+    case settings.persistence do
+      :durable -> {:ok, settings}
+      {:buffered, ms} when is_integer(ms) and ms > 0 -> {:ok, settings}
+      _ -> {:error, :invalid_persistence}
+    end
+  end
+
+  defp settings({_, _, fields}, schema, _, opts) do
+    stored = decode(fields["schema"])
+    settings = decode(fields["settings"])
+
+    cond do
+      Enum.any?(settings, fn {k, v} -> Keyword.get(opts, k, v) != v end) ->
+        {:error, :world_options_mismatch}
+
+      stored.version > schema.version ->
+        {:error, :world_downgrade}
+
+      stored.cell_size != schema.cell_size ->
+        {:error, :grid_changed}
+
+      true ->
+        Enum.reduce_while(stored.actors, {:ok, settings}, fn {type, old}, acc ->
+          new = schema.actors[type]
+
+          cond do
+            is_nil(new) ->
+              {:halt, {:error, {:missing_actor, type}}}
+
+            new.version < old.version ->
+              {:halt, {:error, {:actor_downgrade, type}}}
+
+            new.version > old.version and not function_exported?(new.module, :migrate, 2) ->
+              {:halt, {:error, {:missing_migration, type}}}
+
+            new.version == old.version and new.fields != old.fields ->
+              {:halt, {:error, {:schema_changed, type}}}
+
+            true ->
+              {:cont, acc}
+          end
+        end)
+    end
+  end
+
+  defp declarations(schema, persistence) do
+    types = Map.keys(schema.actors) |> Enum.sort()
+    grid = if schema.cell_size, do: " SPATIAL USING x,y CELL #{schema.cell_size}", else: ""
+
+    policy =
+      case persistence do
+        :durable -> "DURABLE"
+        {:buffered, ms} -> "BUFFERED #{ms} MS"
+      end
+
+    world =
+      "DEFINE WORLD ew_scene BY world_id FOR #{Enum.join(types, ",")}#{grid} PERSIST #{policy} END"
+
+    # Native event lifetimes also make deletion cancel mail, revoke leases and
+    # reject sends to missing actors. Only the engine uses the reserved prefix.
+    actors =
+      for type <- types do
+        ~s(DEFINE ACTOR #{type} STATE #{type} EPHEMERAL UNTIL EVENT "ew_remove_#{type}" BY key END)
+      end
+
+    groups =
+      for {type, actor} <- schema.actors, {:belongs_to, parent} <- actor.relations do
+        "DEFINE GROUP #{group(parent, type)} BY #{parent}_id FOR #{type}"
+      end
+
+    Enum.join([world] ++ groups ++ actors, "\n")
+  end
+
+  def group(parent, child), do: "ew_rel_#{byte_size(to_string(parent))}_#{parent}_#{child}"
+
+  def fetch(world, type, id) do
+    with {:ok, [row], _} <- DB.fetch(world.db, [DB.object(type, id)]) do
+      if row, do: load(world, type, row), else: {:error, :not_found}
+    end
+  end
+
+  def load(world, type, {id, rev, fields}) do
+    spec = World.definition!(world, type)
+    version = fields["ew_version"]
+
+    state =
+      for {k, v} <- Map.drop(fields, ["ew_version", "ew_mission", "world_id"]), into: %{} do
+        {String.to_existing_atom(k), scalar(v)}
+      end
+
+    state = if version < spec.version, do: spec.module.migrate(version, state), else: state
+
+    with :ok <- EntiaWorld.Definition.validate(spec.fields, state) do
+      {:ok,
+       %Actor{
+         world: world,
+         id: id,
+         type: type,
+         version: spec.version,
+         migrated: version < spec.version,
+         revision: rev,
+         state: state,
+         mission: decode(fields["ew_mission"])
+       }}
+    end
+  end
+
+  def project(fields, names) do
+    for name <- names,
+        {:ok, v} <- [Map.fetch(fields, to_string(name))],
+        into: %{},
+        do: {name, scalar(v)}
+  end
+
+  defp scalar(<<131, _::binary>> = data), do: decode(data)
+  defp scalar(value), do: value
+  defp decode(nil), do: nil
+  defp decode(value), do: :erlang.binary_to_term(value, [:safe])
+
+  defp encode(v) when is_number(v) or is_binary(v) or is_boolean(v) or is_nil(v), do: v
+  defp encode(v), do: DB.etf(v)
+
+  defp persistent(value), do: if(data?(value), do: :ok, else: {:error, :non_persistent_data})
+
+  def data?(v) when is_map(v), do: Enum.all?(Map.to_list(v), &data?/1)
+  def data?(v) when is_list(v), do: Enum.all?(v, &data?/1)
+  def data?(v) when is_tuple(v), do: data?(Tuple.to_list(v))
+  def data?(v), do: is_number(v) or is_atom(v) or is_binary(v)
+
+  def commit(actor, ctx, authority, message) do
+    object = DB.object(actor.type, actor.id)
+    checks = [{:expect, object, actor.revision}]
+    ack = if message, do: [{:ack, message}], else: []
+    writes = changes(actor, ctx, object)
+
+    outbox = Enum.reverse(ctx.outbox) |> Enum.map(&operation(&1, Actor.address(actor)))
+    DB.write(authority, checks ++ ack ++ writes ++ outbox)
+  end
+
+  defp gone(actor), do: DB.object("ew_gone_#{actor.type}", actor.id)
+
+  defp changes(actor, %{removal: reason} = ctx, object) when not is_nil(reason) do
+    [{:delete, object}, {:put, gone(actor), %{at: ctx.now, reason: DB.etf(reason)}}]
+  end
+
+  defp changes(actor, ctx, object) do
+    # Replace on creation, migration or field deletion. Patch ordinary updates
+    # so unchanged inventories and histories never cross the NIF boundary again.
+    replace =
+      is_nil(actor.revision) or actor.migrated or
+        Enum.any?(actor.state, fn {key, _} -> not Map.has_key?(ctx.state, key) end)
+
+    if replace do
+      fields = Map.new(ctx.state, fn {name, value} -> {name, encode(value)} end)
+      fields = Map.merge(fields, %{world_id: actor.world.id, ew_version: actor.version})
+      fields = if ctx.mission, do: Map.put(fields, :ew_mission, DB.etf(ctx.mission)), else: fields
+      checks = if is_nil(actor.revision), do: [{:expect, gone(actor), nil}], else: []
+      checks ++ [{:put, object, fields}]
+    else
+      fields = Map.new(ctx.changes, fn {name, value} -> {name, encode(value)} end)
+
+      fields =
+        if ctx.mission === actor.mission,
+          do: fields,
+          else: Map.put(fields, :ew_mission, encode(ctx.mission))
+
+      if map_size(fields) == 0, do: [], else: [{:patch, object, fields}]
+    end
+  end
+
+  defp operation({:emit, name, fields}, _) do
+    {:emit, name, Map.new(fields, fn {key, value} -> {key, encode(value)} end)}
+  end
+
+  defp operation({kind, {type, id}, name, payload, opts}, from) do
+    {:send, {:actor, type, id}, :ew_work, %{data: DB.etf({kind, name, payload, from})}, opts}
+  end
+
+  def validate_outbox(world, ops) do
+    Enum.reduce_while(ops, :ok, fn
+      {:emit, name, _}, _ ->
+        if String.starts_with?(to_string(name), "ew_"),
+          do: {:halt, {:error, :reserved_event}},
+          else: {:cont, :ok}
+
+      {_, {type, _}, _, _, _}, _ ->
+        case World.definition(world).actors[type] do
+          nil ->
+            {:halt, {:error, :unknown_actor}}
+
+          mod ->
+            if mod.__actor__().mode == :passive,
+              do: {:halt, {:error, :passive}},
+              else: {:cont, :ok}
+        end
+    end)
+  end
+
+  def enqueue(actor, kind, name, payload, opts) do
+    op = {kind, Actor.address(actor), name, payload, opts}
+
+    with :ok <- validate_outbox(actor.world, [op]), true <- data?(op) do
+      DB.write(actor.world.db, [operation(op, nil)])
+    else
+      false -> {:error, :non_persistent_data}
+      error -> error
+    end
+  end
+
+  def unpack(%{name: "ew_work", payload: %{"data" => data}}), do: decode(data)
+  def unpack(msg), do: {:message, msg.name, msg.payload, nil}
+
+  def reject(message, reason) do
+    {:actor, family, id} = message.lease.object
+
+    DB.write(message.lease, [
+      {:ack, message},
+      {:append, :ew_failure,
+       %{
+         message_id: message.id,
+         family: to_string(family),
+         actor_id: id,
+         work: DB.etf(unpack(message)),
+         reason: inspect(reason)
+       }}
+    ])
+  end
+end
