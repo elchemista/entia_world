@@ -9,11 +9,22 @@ defmodule EntiaWorld.Definition do
       import EntiaWorld.Definition
       import EntiaWorld.Transition
 
-      for name <- [:fields, :commands, :laws] do
+      for name <- [:fields, :commands, :laws, :traits, :missions, :emitters, :reactions] do
         Module.register_attribute(__MODULE__, name, accumulate: true)
       end
     end
   end
+
+  defmacro mission(name, mod), do: quote(do: @missions({unquote(name), unquote(mod)}))
+  defmacro emits(name, opts), do: quote(do: @emitters({unquote(name), unquote(opts)}))
+
+  defmacro reacts_to(name, opts \\ []) do
+    quote do
+      @reactions {unquote(name), unquote(opts)}
+    end
+  end
+
+  defmacro trait(name), do: quote(do: @traits(unquote(name)))
 
   defmacro field(name, type, opts \\ []) do
     quote do
@@ -62,13 +73,6 @@ defmodule EntiaWorld.Definition do
     end
   end
 
-  def laws!(mod) do
-    for {law, opts} <- list(mod, :laws) do
-      callback!(law, :validate, 2)
-      {law, opts}
-    end
-  end
-
   def component(mod) do
     fields =
       for {name, type, opts} <- list(mod, :fields) do
@@ -101,7 +105,15 @@ defmodule EntiaWorld.Definition do
         {identifier!(name), {mod, fun, Keyword.delete(opts, :with)}}
       end
 
-    %{fields: fields, commands: commands, laws: laws!(mod)}
+    %{
+      fields: fields,
+      commands: commands,
+      laws: list(mod, :laws),
+      traits: list(mod, :traits),
+      missions: list(mod, :missions),
+      emits: list(mod, :emitters),
+      reactions: EntiaWorld.Effect.reactions!(mod, list(mod, :reactions))
+    }
   end
 
   def actor(mod) do
@@ -123,7 +135,11 @@ defmodule EntiaWorld.Definition do
       raise ArgumentError, "missing required field #{field} in #{inspect(mod)}"
     end
 
-    missions = unique!(list(mod, :missions), :mission)
+    laws = Enum.flat_map(components, & &1.laws)
+    Enum.each(laws, &EntiaWorld.Law.check!(&1, fields))
+    traits = components |> Enum.flat_map(& &1.traits) |> Enum.map(&identifier!/1) |> Enum.uniq()
+
+    missions = unique!(Enum.flat_map(components, & &1.missions), :mission)
 
     for {_, mission} <- missions do
       callback!(mission, :start, 2)
@@ -140,11 +156,8 @@ defmodule EntiaWorld.Definition do
       raise ArgumentError, "a passive actor cannot process commands or missions"
     end
 
-    for {name, opts} <- list(mod, :emitters) do
-      unless is_number(opts[:radius]) and opts[:radius] >= 0 do
-        raise ArgumentError, "missing or invalid radius for #{name}"
-      end
-    end
+    emits = EntiaWorld.Effect.emitters!(Enum.flat_map(components, & &1.emits), fields)
+    reactions = Enum.flat_map(components, & &1.reactions)
 
     %{
       module: mod,
@@ -153,12 +166,13 @@ defmodule EntiaWorld.Definition do
       fields: fields,
       commands: commands,
       abilities: options,
-      laws: Enum.flat_map(components, & &1.laws),
+      laws: laws,
+      traits: traits,
       missions: missions,
       relations: relations,
       visual: list(mod, :visuals),
-      emits: list(mod, :emitters),
-      reactions: list(mod, :reactions),
+      emits: emits,
+      reactions: reactions,
       mode: mode,
       idle_timeout: timeout
     }

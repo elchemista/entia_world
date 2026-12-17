@@ -66,6 +66,109 @@ The [Ironvale example](../examples/forge.exs) lets two players compete for the l
 
 To retire a type, stop spawning it and remove its instances as needed. Keep its declaration in the realm. Dropping a previously saved type causes startup to return `{:error, {:missing_actor, type}}`.
 
+## Build a world from extensions
+
+[Realm.Trade](../examples/realm/trade.ex) bundles the empire and market. Add it to a world with one declaration. The compiler gathers the abilities, traits, commands, missions, effects and laws from those actors.
+
+```elixir
+# Realm.Trade
+use EntiaWorld.Extension
+actor Realm.Empire
+actor Realm.Market
+
+# Realm
+use EntiaWorld.World
+space :cartesian, cell_size: 16
+extension Realm.Trade
+ruleset :training, allow: [:empire], laws: [{Realm.GoldLimit, max: 10}]
+```
+
+Extensions can include other extensions. They expand in declaration order. Duplicate extensions, actor types, fields, commands, missions or ruleset names fail compilation. The world explicitly selects its extensions at build time. You can spawn individual actors while the game runs.
+
+### Give an empire a permanent worker
+
+[Realm.Empire](../examples/realm/empire.ex) monitors the processes connected to it. In a Phoenix app, each LiveView calls `:join` once on connection. When the tab disappears, the empire handles `:DOWN` and drops that monitor.
+
+```elixir
+# Inside the empire
+runtime :resident
+
+def handle_activate(_state, _ctx), do: %{}
+
+def handle_call(:join, {pid, _}, sessions) do
+  sessions = Map.put_new_lazy(sessions, pid, fn -> Process.monitor(pid) end)
+  {:reply, :ok, sessions}
+end
+
+def handle_call(:sessions, _, sessions), do: {:reply, map_size(sessions), sessions}
+
+def handle_info({:DOWN, ref, :process, pid, _}, ctx) do
+  if ctx.local[pid] == ref, do: local(ctx, Map.delete(ctx.local, pid)), else: ctx
+end
+```
+
+```elixir
+# From a connected process
+Actor.call(empire, :join)
+GenServer.call(Actor.via(empire), :sessions)
+Actor.send(empire, :tribute, gold: 15)
+```
+
+- `Actor.call/2` activates the worker if needed. The local `handle_call/3` callback receives only the request, caller and local state. Keep session PIDs and monitor references here. Gameplay writes use `Actor.command/4` or durable messages.
+- `Actor.via(world, {:empire, player_id})` addresses the current worker without fetching a snapshot. Direct OTP calls require an active worker. `Actor.whereis/2` returns its current PID or `nil`.
+- The OTP name follows worker replacements while the world is open. Local state is lost on restart. Monitor the PID and rejoin after a crash. After closing and reopening a world, resolve the name with the new world handle.
+- A resident hibernates even if its idle callback requests passivation. `Actor.deactivate/1` returns `{:error, :resident}`. Use `World.remove_actor/2` only for permanent deletion. Closing the world releases its workers and preserves the actors.
+
+### Find capabilities and resolve effects
+
+The [treasury ability](../examples/realm/treasury.ex) adds the `:trader` trait. The [market](../examples/realm/market.ex) declares `trait :tradable` directly. Use either kind of trait in `World.find/2`, `World.nearby/3`, `World.children/3` or `World.observe/2`. Combine it with `type:` to narrow the results.
+
+```elixir
+Actor.has_trait?(empire, :trader)
+World.types_with(world, :tradable)
+World.nearby(world, {14, 0}, radius: 5, trait: :tradable)
+```
+
+```elixir
+# Realm.Prosperity
+use EntiaWorld.Effect
+targets [:empire]
+modifier :gold, :add, 4
+
+# Realm.Market
+field :reach, :integer, min: 0, max: 20, default: 5
+emits Realm.Prosperity, radius: :reach
+
+# Realm.Treasury
+reacts_to Realm.Prosperity, with: :market_bonus
+
+def handle_command(:collect, %{gold: amount}, ctx) when amount > 0 do
+  ctx |> set(:gold, ctx.state.gold + amount) |> apply_effects()
+end
+
+def market_bonus(effect, ctx) do
+  set(ctx, :gold, EntiaWorld.Effect.modify([effect], :gold, ctx.state.gold))
+end
+```
+
+When a collection command calls `apply_effects(ctx)`, the engine uses the proposed position and runs matching callbacks. A callback can return a transition or reject it. A simple `reacts_to :signal` remains query-only. Use `World.effects(actor)` and `EntiaWorld.Effect.modify(effects, stat, base)` to calculate temporary stats without storing a modified base value.
+
+Dynamic radii use the numeric field’s `max` to bound the spatial search and the source’s current value for the exact distance check. Fixed numeric radii still work. Effects run in ascending `priority` order, then by source address and name. Modifiers support `:add`, `:multiply` and `:set`. Within each effect, modifiers run in declaration order.
+
+### Select the rules for one world
+
+Open a new training world with `EntiaWorld.create(Realm, ruleset: :training)`. Only empires can spawn here. The [gold limit](../examples/realm/gold_limit.ex) caps the balance at ten. Another instance can use the default rules and all registered actor types.
+
+```elixir
+use EntiaWorld.Law, requires: [:gold]
+
+def apply(ctx, opts), do: set(ctx, :gold, min(ctx.state.gold, opts[:max]))
+```
+
+Actor laws run first, followed by ability laws, world laws and the chosen ruleset’s laws. Each optional `apply/2` transforms the proposal. The engine recomputes changes and checks the final state with `validate/2` before committing. A rejection cancels the proposed state and outgoing messages. Simulation follows the same steps. Laws must be pure because conflicts may trigger retries.
+
+EntiaDB stores the selected ruleset name. Reopening without the option restores it. Supplying a different name returns `{:error, :world_options_mismatch}`. Bump the world version when changing an existing profile’s declarations. Worlds saved before rulesets use the default rules.
+
 ## Make the cost follow the action
 
 **An actor can exist without a running process.** Choose how each type lives.
@@ -114,7 +217,7 @@ The [benchmark](../bench/world.exs) runs 500 simulated agents with 32 concurrent
 
 | Mechanic | EntiaWorld API |
 | --- | --- |
-| Share movement between players and NPCs | `use EntiaWorld.Ability, requires: [:energy]` lets a module contribute fields, commands, and laws. Configure it with `ability Movement, speed: 2` and read `ctx.opts[:speed]`. |
+| Share movement between players and NPCs | `use EntiaWorld.Ability, requires: [:energy]` lets a module contribute fields, commands, traits, missions, effects and laws. Configure it with `ability Movement, speed: 2` and read `ctx.opts[:speed]`. |
 | Enforce a rule across the realm | `law MyLaw` runs `validate(ctx, opts)` before commit. Compare `ctx.before`, `ctx.state`, and `ctx.changes`. Return `:ok` or `{:error, reason}`. |
 | Model guild membership | `belongs_to :guild` creates `guild_id` and an indexed group. Pair it with `has_many :player` and query `World.children(guild, :player)`. Members retain independent leases. |
 | Run a mission while a player is away | `mission :work, MyMission` registers `start/2` and `handle_event/3`. Save progress with `phase(ctx, :returning, after: 500, data: data)` and finish with `complete(ctx)`. Each actor has one active mission slot. |

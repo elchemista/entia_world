@@ -13,6 +13,7 @@ defmodule EntiaWorld do
         :id,
         :name,
         :seed,
+        :ruleset,
         :path,
         :persistence,
         :workers,

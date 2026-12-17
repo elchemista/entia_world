@@ -12,7 +12,7 @@ defmodule EntiaWorld.Query do
   def find(world, opts) do
     with {:ok, limit} <- limit(opts),
          :ok <- known_type(world, opts[:type]) do
-      types = if opts[:type], do: [opts[:type]], else: Map.keys(World.definition(world).actors)
+      types = matching_types(world, opts)
 
       Enum.reduce_while(types, {:ok, []}, fn type, {:ok, acc} ->
         with {:ok, rows, _} <- DB.scan(world.db, type, limit - length(acc)),
@@ -97,33 +97,71 @@ defmodule EntiaWorld.Query do
     is_list(world.projection) and Enum.all?(fields, &(&1 in world.projection))
   end
 
+  # During a transition, resolve effects against the proposed position, including
+  # movement in this very command. Ordinary actor snapshots are refreshed first.
+  def effects(%EntiaWorld.Transition{} = ctx), do: influences(ctx)
+
   def effects(actor) do
-    with {:ok, target} <- Actor.reload(actor), %{x: x, y: y} <- target.state do
-      reactions = Actor.definition(target).reactions
+    with {:ok, current} <- Actor.reload(actor), do: influences(current)
+  end
 
-      sources =
-        for {type, mod} <- World.definition(target.world).actors,
-            {effect, opts} <- mod.__actor__().emits,
-            effect in reactions,
-            do: {type, effect, opts}
+  defp influences(%{state: %{x: x, y: y}} = target) when is_number(x) and is_number(y) do
+    reactions = Actor.definition(target).reactions
 
-      Enum.reduce_while(sources, {:ok, []}, fn {type, name, opts}, {:ok, acc} ->
-        case nearby(target.world, {x, y}, type: type, radius: opts[:radius], limit: @max_results) do
-          {:ok, actors} ->
-            fields =
-              for source <- actors,
-                  Actor.address(source) != Actor.address(target),
-                  do: %{source: Actor.address(source), name: name, options: opts}
+    sources =
+      for {type, mod} <- World.definition(target.world).actors,
+          emitter <- mod.__actor__().emits,
+          emitter.targets == :all or target.type in emitter.targets,
+          List.keymember?(reactions, emitter.name, 0),
+          do: {type, emitter}
 
-            {:cont, {:ok, fields ++ acc}}
+    Enum.reduce_while(sources, {:ok, []}, fn {type, emitter}, {:ok, acc} ->
+      opts = [type: type, radius: emitter.bound, limit: @max_results]
 
-          error ->
-            {:halt, error}
-        end
-      end)
-    else
-      {:error, _} = error -> error
-      _ -> {:error, :no_position}
+      relevant? = fn source ->
+        r = radius(emitter.radius, source)
+
+        Actor.address(source) != Actor.address(target) and is_number(r) and r >= 0 and
+          distance2(source.state, {x, y}) <= r * r
+      end
+
+      case around(target.world, {x, y}, opts, nil, relevant?) do
+        {:ok, actors} ->
+          effects =
+            for source <- actors do
+              opts = Keyword.replace!(emitter.options, :radius, radius(emitter.radius, source))
+
+              %{
+                name: emitter.name,
+                source: Actor.address(source),
+                priority: emitter.priority,
+                modifiers: emitter.modifiers,
+                options: opts
+              }
+            end
+
+          {:cont, {:ok, effects ++ acc}}
+
+        error ->
+          {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, effects} -> {:ok, Enum.sort_by(effects, &{&1.priority, &1.source, &1.name})}
+      error -> error
+    end
+  end
+
+  defp influences(_), do: {:error, :no_position}
+  defp radius(value, _) when is_number(value), do: value
+  defp radius(key, source), do: Map.get(source.state, key)
+
+  defp matching_types(world, opts) do
+    case {opts[:type], opts[:trait]} do
+      {nil, nil} -> Map.keys(World.definition(world).actors)
+      {nil, trait} -> World.types_with(world, trait)
+      {type, nil} -> [type]
+      {type, trait} -> if trait in World.definition!(world, type).traits, do: [type], else: []
     end
   end
 
@@ -167,12 +205,17 @@ defmodule EntiaWorld.Query do
     type = opts[:type]
 
     with {:ok, limit} <- limit(opts), :ok <- known_type(world, type) do
-      types = Map.new(World.definition(world).actors, fn {name, _} -> {to_string(name), name} end)
+      types = Map.new(matching_types(world, opts), &{to_string(&1), &1})
 
       Enum.reduce_while(cells, {:ok, %{}}, fn cell, {:ok, acc} ->
         selector = if type, do: Grid.of_type(cell, type), else: cell
 
         with {:ok, ids} <- DB.members(world.db, selector),
+             ids =
+               if(opts[:trait],
+                 do: Enum.filter(ids, &Map.has_key?(types, elem(&1, 1))),
+                 else: ids
+               ),
              cache = if(view && ids != [], do: Cells.get(world, cell)),
              {:ok, found} <- batches({world, cache}, ids, types, predicate, acc, limit) do
           if map_size(found) == limit, do: {:halt, {:ok, found}}, else: {:cont, {:ok, found}}

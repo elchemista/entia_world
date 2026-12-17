@@ -41,12 +41,17 @@ defmodule EntiaWorld.Instance do
     world = %{world | supervisor: sup, owner: self()}
 
     for {type, module} <- World.definition(world).actors, module.__actor__().mode != :passive do
-      {:ok, _} =
-        DB.on_ready(world.db, type, fn {:actor, _, id} -> Runtime.activate(world, {type, id}) end)
-
       if module.__actor__().mode == :resident do
         {:ok, objects} = DB.members(world.db, DB.World.of_type(world.selector, type))
-        for {:object, _, id} <- objects, do: Runtime.activate(world, {type, id})
+
+        for {:object, _, id} <- objects do
+          {:ok, _pid} = Runtime.activate(world, {type, id})
+        end
+      else
+        {:ok, _} =
+          DB.on_ready(world.db, type, fn {:actor, _, id} ->
+            Runtime.activate(world, {type, id})
+          end)
       end
     end
 
@@ -59,6 +64,11 @@ defmodule EntiaWorld.Instance do
   def handle_call({:cell, cell}, _, world), do: {:reply, Cells.open(world, cell), world}
 
   @impl true
+  def handle_info({:retire, pid}, world) do
+    DynamicSupervisor.terminate_child(world.supervisor, pid)
+    {:noreply, world}
+  end
+
   def handle_info(:expire_cells, world) do
     Cells.expire(world.cells)
     {:noreply, world}
@@ -68,7 +78,7 @@ defmodule EntiaWorld.Instance do
 
   @impl true
   def terminate(_, world) do
-    for {type, module} <- World.definition(world).actors, module.__actor__().mode != :passive do
+    for {type, module} <- World.definition(world).actors, module.__actor__().mode == :on_demand do
       DB.off_ready(world.db, type)
     end
 

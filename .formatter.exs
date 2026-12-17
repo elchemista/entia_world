@@ -21,6 +21,13 @@ dsl = [
   animation: 2,
   sound: 2,
   emits: 2,
+  trait: 1,
+  extension: 1,
+  ruleset: 2,
+  targets: 1,
+  modifier: 3,
+  priority: 1,
+  reacts_to: 2,
   reacts_to: 1
 ]
 

@@ -1,6 +1,6 @@
 defmodule EntiaWorld.Ability do
   @moduledoc """
-  Contributes fields, commands and laws to any actor. Declare dependencies
+  Contributes traits, fields, commands, laws, missions and spatial effects to any actor. Declare dependencies
   with `use EntiaWorld.Ability, requires: [:fuel]`. Handlers receive
   `(command, params, ctx)` and can read their configuration in `ctx.opts`.
   """
@@ -8,6 +8,7 @@ defmodule EntiaWorld.Ability do
     quote do
       use EntiaWorld.Definition
       @requires Keyword.get(unquote(opts), :requires, [])
+      for name <- Keyword.get(unquote(opts), :traits, []), do: @traits(name)
       @before_compile EntiaWorld.Ability
     end
   end

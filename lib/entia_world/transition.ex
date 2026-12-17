@@ -28,6 +28,15 @@ defmodule EntiaWorld.Transition do
   @type t :: %__MODULE__{}
   @type result :: t() | {:ok, t()} | {:error, term()}
 
+  @doc "Resolve nearby influences at the proposed position and run declared callbacks once."
+  def apply_effects(ctx), do: EntiaWorld.Effect.react(ctx)
+
+  @doc false
+  def normalize(%__MODULE__{} = ctx), do: {:ok, ctx}
+  def normalize({:ok, %__MODULE__{} = ctx}), do: {:ok, ctx}
+  def normalize({:error, _} = error), do: error
+  def normalize(_), do: {:error, :invalid_transition}
+
   def set(ctx, key, value), do: %{ctx | state: Map.put(ctx.state, key, value)}
   def reply(ctx, value), do: %{ctx | reply: value}
   def local(ctx, data), do: %{ctx | local: data}

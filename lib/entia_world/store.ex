@@ -7,12 +7,20 @@ defmodule EntiaWorld.Store do
     definition = module.__world__()
     actors = Map.new(definition.actors, fn {type, mod} -> {type, mod.__actor__()} end)
     schema = %{definition | actors: actors}
-    for {_, actor} <- actors, {_, mission} <- actor.missions, do: Code.ensure_loaded!(mission)
+
+    for {_, actor} <- actors do
+      for {_, mission} <- actor.missions, do: Code.ensure_loaded!(mission)
+      for {law, _} <- actor.laws, do: Code.ensure_loaded!(law)
+    end
+
+    for {law, _} <- schema.laws, do: Code.ensure_loaded!(law)
+    for {_, profile} <- schema.rulesets, {law, _} <- profile.laws, do: Code.ensure_loaded!(law)
     metadata = DB.object(:ew_world, id)
 
     with :ok <- persistent({schema, opts}),
          {:ok, [row], _} <- DB.fetch(db, [metadata]),
          {:ok, settings} <- settings(row, schema, id, opts),
+         :ok <- check_ruleset(schema, settings.ruleset),
          {:ok, _, _} <- DB.execute(db, declarations(schema, settings.persistence)),
          {:ok, selector} <- DB.world(db, :ew_scene, id),
          {:ok, _} <-
@@ -24,14 +32,22 @@ defmodule EntiaWorld.Store do
          module: module,
          selector: selector,
          name: settings.name,
+         ruleset: settings.ruleset,
          seed: settings.seed
        }}
     end
   end
 
+  defp check_ruleset(_, nil), do: :ok
+
+  defp check_ruleset(schema, key) do
+    if Map.has_key?(schema.rulesets, key), do: :ok, else: {:error, :unknown_ruleset}
+  end
+
   defp settings(nil, _, id, opts) do
     settings = %{
       name: Keyword.get(opts, :name, to_string(id)),
+      ruleset: opts[:ruleset],
       seed: Keyword.get(opts, :seed, 0),
       persistence: Keyword.get(opts, :persistence, :durable)
     }
@@ -45,7 +61,7 @@ defmodule EntiaWorld.Store do
 
   defp settings({_, _, fields}, schema, _, opts) do
     stored = decode(fields["schema"])
-    settings = decode(fields["settings"])
+    settings = Map.put_new(decode(fields["settings"]), :ruleset, nil)
 
     cond do
       Enum.any?(settings, fn {k, v} -> Keyword.get(opts, k, v) != v end) ->
@@ -53,6 +69,10 @@ defmodule EntiaWorld.Store do
 
       stored.version > schema.version ->
         {:error, :world_downgrade}
+
+      settings.ruleset && stored.rulesets[settings.ruleset] != schema.rulesets[settings.ruleset] &&
+          stored.version == schema.version ->
+        {:error, :ruleset_changed}
 
       stored.cell_size != schema.cell_size ->
         {:error, :grid_changed}

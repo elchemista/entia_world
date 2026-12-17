@@ -6,18 +6,29 @@ defmodule EntiaWorld.World do
   alias EntiaWorld.{Actor, Definition, Engine, Query, Runtime, Store}
   alias EntiaDB.World, as: Grid
 
-  defstruct [:id, :name, :seed, :module, :db, :selector, :supervisor, :owner, :projection, :cells]
+  defstruct [
+    :id,
+    :name,
+    :seed,
+    :module,
+    :ruleset,
+    :db,
+    :selector,
+    :supervisor,
+    :owner,
+    :projection,
+    :cells
+  ]
+
   @type t :: %__MODULE__{}
 
   defmacro __using__(opts) do
     quote do
-      import EntiaWorld.World, only: [actor: 1, space: 2, clock: 1, visibility: 1]
-      import EntiaWorld.Definition, only: [law: 1, law: 2]
+      use EntiaWorld.Extension
+      import EntiaWorld.World, only: [space: 2, clock: 1, visibility: 1]
       @world_version Keyword.get(unquote(opts), :version, 1)
       @grid nil
       @visibility nil
-      Module.register_attribute(__MODULE__, :actors, accumulate: true)
-      Module.register_attribute(__MODULE__, :laws, accumulate: true)
       @before_compile EntiaWorld.World
     end
   end
@@ -32,7 +43,6 @@ defmodule EntiaWorld.World do
   end
 
   defmacro clock(:realtime), do: :ok
-  defmacro actor(mod), do: quote(do: @actors(unquote(mod)))
   defmacro visibility(mod), do: quote(do: @visibility(unquote(mod)))
 
   defmacro __before_compile__(%{module: mod}) do
@@ -48,11 +58,35 @@ defmodule EntiaWorld.World do
     visibility = Module.get_attribute(mod, :visibility)
     if visibility, do: Definition.callback!(visibility, :visible?, 2)
 
+    actors = Definition.unique!(types, :actor)
+    laws = Definition.list(mod, :laws)
+    check_laws!(laws, actors)
+
+    profiles =
+      for {name, opts} <- Definition.list(mod, :rulesets) do
+        opts = Keyword.validate!(opts, allow: Map.keys(actors), laws: [])
+        allow = opts[:allow]
+
+        unless is_list(allow) and allow != [] and Enum.all?(allow, &Map.has_key?(actors, &1)),
+          do: raise(ArgumentError, "invalid actor list for ruleset #{inspect(name)}")
+
+        extra =
+          Enum.map(opts[:laws], fn
+            mod when is_atom(mod) -> {mod, []}
+            {mod, config} -> {mod, config}
+          end)
+
+        check_laws!(extra, Map.take(actors, allow))
+        {Definition.identifier!(name), %{allow: allow, laws: extra}}
+      end
+
     spec = %{
-      actors: Definition.unique!(types, :actor),
+      actors: actors,
+      extensions: Definition.list(mod, :extensions),
+      rulesets: Definition.unique!(profiles, :ruleset),
       cell_size: grid,
       version: Definition.version!(Module.get_attribute(mod, :world_version)),
-      laws: Definition.laws!(mod),
+      laws: laws,
       visibility: visibility
     }
 
@@ -63,6 +97,30 @@ defmodule EntiaWorld.World do
     end
   end
 
+  defp check_laws!(laws, actors) do
+    for rule <- laws, {_, mod} <- actors, do: EntiaWorld.Law.check!(rule, mod.__actor__().fields)
+  end
+
+  @doc "Active laws for this world, including the selected ruleset."
+  def laws(%{ruleset: nil} = world), do: definition(world).laws
+
+  def laws(world) do
+    spec = definition(world)
+    spec.laws ++ Map.fetch!(spec.rulesets, world.ruleset).laws
+  end
+
+  @doc "Registered types with the given trait, including traits supplied by abilities."
+  def types_with(world, trait) do
+    for {type, mod} <- definition(world).actors, trait in mod.__actor__().traits, do: type
+  end
+
+  defp permitted?(%{ruleset: nil}, _type), do: :ok
+
+  defp permitted?(world, type) do
+    profile = Map.fetch!(definition(world).rulesets, world.ruleset)
+    if type in profile.allow, do: :ok, else: {:error, :actor_not_allowed}
+  end
+
   def definition(world), do: world.module.__world__()
   def definition!(world, type), do: Map.fetch!(definition(world).actors, type).__actor__()
 
@@ -71,9 +129,13 @@ defmodule EntiaWorld.World do
 
     with true <- is_binary(id) or is_integer(id),
          {type, _} <- Enum.find(definition(world).actors, fn {_, mod} -> mod == module end),
+         :ok <- permitted?(world, type),
          {:ok, actor} <- Engine.create(world, type, id, state) do
-      if module.__actor__().mode == :resident, do: Actor.activate(actor)
-      {:ok, actor}
+      if module.__actor__().mode == :resident do
+        with {:ok, _pid} <- Actor.activate(actor), do: {:ok, actor}
+      else
+        {:ok, actor}
+      end
     else
       false -> {:error, :invalid_id}
       nil -> {:error, :unknown_actor}

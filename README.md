@@ -92,6 +92,24 @@ World.remove_actor(world, Actor.address(shrine))
 Actor.deactivate(knight)
 ```
 
+## One empire, two browser tabs, one OTP process
+
+```elixir
+# Empire
+runtime :resident
+ability Treasury
+
+# Each tab joins the same process.
+Actor.call(empire, :join)
+
+# The last tab closes. The empire can still receive tribute.
+Actor.send(empire, :tribute, gold: 15)
+```
+
+A resident hibernates between orders. If its process crashes, OTP starts a replacement. Reopen the world and every saved empire comes back online. Session monitors live only in the worker.
+
+[Empire example](examples/realm.exs) · [Compose actors, laws and effects](docs/guide.md#build-a-world-from-extensions)
+
 ## Try it
 
 Run the duel twice from a checkout. Only the shrine’s position changes.
@@ -101,6 +119,7 @@ mix run examples/crypt.exs      # Three tiles away. The knight earns 10 XP.
 mix run examples/crypt.exs 21   # Six tiles away. The skeleton survives.
 ```
 
+- **Empires** · Run `mix run examples/realm.exs`. A passive market adds four gold to a resident empire’s treasury.
 - **Crafting** · [Open Ironvale in Livebook](https://livebook.dev/run?url=https%3A%2F%2Fgithub.com%2Felchemista%2Fentia_world%2Fblob%2Fmain%2Flivebooks%2Fironvale.livemd). Race for the last ingot, close the world, then reopen it to see who receives the sword.
 - **Autonomous missions** · [Send 500 fleets to one asteroid](examples/mining.exs). Each fleet mines, returns, and unloads while its owner is offline.
 - **AI agents** · [Inspect available actions, preview commands, and observe nearby actors](docs/guide.md#let-an-agent-preview-an-attack).

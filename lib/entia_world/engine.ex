@@ -74,11 +74,14 @@ defmodule EntiaWorld.Engine do
     spec = Actor.definition(actor)
     ctx = %{context(actor, local, now) | kind: kind, name: name, from: from}
 
+    laws = spec.laws ++ World.laws(actor.world)
+
     with :ok <- permitted(actor, ctx),
-         {:ok, proposal} <- normalize(dispatch(spec, ctx, payload)),
+         {:ok, proposal} <- Transition.normalize(dispatch(spec, ctx, payload)),
+         {:ok, proposal} <- transform(laws, proposal),
          {:ok, proposal} <- removal(spec.module, proposal),
          proposal = %{proposal | changes: changed_fields(actor, proposal.state)},
-         :ok <- validate(spec, actor.world, proposal) do
+         :ok <- validate(spec, actor.world, proposal, laws) do
       {:ok, proposal}
     end
   end
@@ -144,17 +147,12 @@ defmodule EntiaWorld.Engine do
       else: {:error, :unhandled_message}
   end
 
-  defp normalize(%Transition{} = ctx), do: {:ok, ctx}
-  defp normalize({:ok, %Transition{} = ctx}), do: {:ok, ctx}
-  defp normalize({:error, _} = error), do: error
-  defp normalize(_), do: {:error, :invalid_transition}
-
   defp removal(_, %{removal: nil} = ctx), do: {:ok, ctx}
   defp removal(_, %{kind: :create}), do: {:error, :removed_on_create}
 
   defp removal(mod, ctx) do
     if function_exported?(mod, :handle_remove, 2),
-      do: normalize(mod.handle_remove(ctx.removal, ctx)),
+      do: Transition.normalize(mod.handle_remove(ctx.removal, ctx)),
       else: {:ok, ctx}
   end
 
@@ -166,12 +164,28 @@ defmodule EntiaWorld.Engine do
     Map.reject(state, fn {key, value} -> Map.fetch(actor.state, key) === {:ok, value} end)
   end
 
-  defp validate(spec, world, ctx) do
+  defp transform(laws, ctx) do
+    Enum.reduce_while(laws, {:ok, ctx}, fn {module, opts}, {:ok, current} ->
+      if function_exported?(module, :apply, 2) do
+        case Transition.normalize(module.apply(current, opts)) do
+          {:ok, _} = result -> {:cont, result}
+          error -> {:halt, error}
+        end
+      else
+        {:cont, {:ok, current}}
+      end
+    end)
+  end
+
+  defp validate(spec, world, ctx, laws) do
     with :ok <- Definition.validate(spec.fields, ctx.state),
          true <- Store.data?({ctx.changes, ctx.mission, ctx.outbox, ctx.removal}),
          :ok <- Store.validate_outbox(world, ctx.outbox) do
-      Enum.reduce_while(spec.laws ++ World.definition(world).laws, :ok, fn {module, opts}, _ ->
-        case module.validate(ctx, opts) do
+      Enum.reduce_while(laws, :ok, fn {module, opts}, _ ->
+        result =
+          if function_exported?(module, :validate, 2), do: module.validate(ctx, opts), else: :ok
+
+        case result do
           :ok -> {:cont, :ok}
           {:error, _} = error -> {:halt, error}
         end

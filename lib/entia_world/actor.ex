@@ -15,6 +15,7 @@ defmodule EntiaWorld.Actor do
   @callback handle_command(atom(), map(), Transition.t()) :: Transition.result()
   @callback handle_message(atom(), map(), Transition.t()) :: Transition.result()
   @callback handle_event(atom(), map(), Transition.t()) :: Transition.result()
+  @callback handle_call(term(), GenServer.from(), term()) :: {:reply, term(), term()}
   @callback handle_info(term(), Transition.t()) :: Transition.result()
   @callback handle_idle(term()) :: :hibernate | :passivate | :wait
   @callback handle_passivate(term()) :: term()
@@ -26,6 +27,7 @@ defmodule EntiaWorld.Actor do
                       handle_command: 3,
                       handle_message: 3,
                       handle_event: 3,
+                      handle_call: 3,
                       handle_info: 2,
                       handle_idle: 1,
                       handle_passivate: 1,
@@ -42,7 +44,6 @@ defmodule EntiaWorld.Actor do
         only: [
           ability: 1,
           ability: 2,
-          mission: 2,
           runtime: 1,
           runtime: 2,
           belongs_to: 1,
@@ -51,15 +52,13 @@ defmodule EntiaWorld.Actor do
           model: 1,
           sprite: 1,
           animation: 2,
-          sound: 2,
-          emits: 2,
-          reacts_to: 1
+          sound: 2
         ]
 
       @actor_type Keyword.fetch!(unquote(opts), :type)
       @actor_version Keyword.get(unquote(opts), :version, 1)
       @runtime {:on_demand, 30_000}
-      for key <- [:abilities, :missions, :relations, :visuals, :emitters, :reactions] do
+      for key <- [:abilities, :relations, :visuals] do
         Module.register_attribute(__MODULE__, key, accumulate: true)
       end
 
@@ -68,7 +67,6 @@ defmodule EntiaWorld.Actor do
   end
 
   defmacro ability(mod, opts \\ []), do: quote(do: @abilities({unquote(mod), unquote(opts)}))
-  defmacro mission(name, mod), do: quote(do: @missions({unquote(name), unquote(mod)}))
 
   defmacro runtime(mode, opts \\ []) do
     quote do
@@ -86,8 +84,6 @@ defmodule EntiaWorld.Actor do
     do: quote(do: @visuals({:animation, unquote(name), unquote(path)}))
 
   defmacro sound(name, path), do: quote(do: @visuals({:sound, unquote(name), unquote(path)}))
-  defmacro emits(name, opts), do: quote(do: @emitters({unquote(name), unquote(opts)}))
-  defmacro reacts_to(name), do: quote(do: @reactions(unquote(name)))
 
   defmacro __before_compile__(%{module: mod}) do
     spec = Definition.actor(mod)
@@ -99,8 +95,28 @@ defmodule EntiaWorld.Actor do
 
   def address(actor), do: {actor.type, actor.id}
   def definition(actor), do: World.definition!(actor.world, actor.type)
+  @doc "Capabilities inherited from the actor and all its abilities."
+  def traits(actor), do: definition(actor).traits
+
+  @doc "Check a capability without matching on actor type."
+  def has_trait?(actor, trait), do: trait in traits(actor)
   def reload(actor), do: World.get(actor.world, address(actor))
-  def whereis(actor), do: Runtime.whereis(actor.world, address(actor))
+  @doc "An OTP name scoped to the open world. It resolves the replacement PID after a crash."
+  def via(actor), do: via(actor.world, address(actor))
+
+  @doc "Resolve an actor by its world and address without loading a snapshot."
+  def via(world, address), do: {:via, Registry, {EntiaWorld.Registry, {world.db, address}}}
+
+  def whereis(actor), do: whereis(actor.world, address(actor))
+  def whereis(world, address), do: GenServer.whereis(via(world, address))
+
+  @doc """
+  Synchronous OTP request to handle_call/3 for transient state such as session
+  monitors. The callback receives the caller and local state only. Use command/4
+  for gameplay mutations and send/4 for durable work.
+  """
+  def call(actor, request), do: Runtime.request(actor, request)
+
   def activate(actor), do: Runtime.activate(actor.world, address(actor))
   def deactivate(actor), do: Runtime.deactivate(actor)
 
