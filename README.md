@@ -1,138 +1,215 @@
 # EntiaWorld
 
-EntiaWorld è un motore Elixir per giochi, simulazioni e agenti. OTP esegue il comportamento degli attori. [EntiaDB](https://github.com/elchemista/entia_db) gestisce in Rust stato, indici spaziali, mailbox, scadenze e persistenza. Un mondo può continuare a evolversi senza client connessi.
+**A persistent world engine for MMORPGs, strategy games, and AI agents, built with Elixir/OTP and Rust.**
 
-## Un agente che si muove e invia messaggi
+Write the rules for a player, a city, or a dragon in Elixir. OTP runs each actor when it has work to do. [EntiaDB](https://github.com/elchemista/entia_db), the embedded Rust database, keeps its state, location, and pending messages between sessions.
 
-In un checkout locale esegui `mix deps.get` e `iex -S mix`. Per compilare il motore nativo servono Rust e Cargo. L'esempio usa un mondo nuovo a ogni esecuzione.
+[**Run Ironvale in Livebook →**](https://livebook.dev/run?url=https%3A%2F%2Fgithub.com%2Felchemista%2Fentia_world%2Fblob%2Fmain%2Flivebooks%2Fironvale.livemd) · [Notebook source](livebooks/ironvale.livemd) · [500-agent benchmark](#local-benchmark-with-500-agents)
+
+## Two players. One last ingot.
+
+Ash and Kit both click **Craft** at the same forge. The winner logs out. The world shuts down with the sword still due for delivery. Who gets it when the world comes back?
+
+Here's the entire crafting rule in [Ironvale’s forge](examples/forge/forge.ex).
 
 ```elixir
-defmodule Demo.Agent do
-  use EntiaWorld.Actor, type: :agent, version: 1
+def handle_command(:craft, _, %{state: %{iron: 0}}), do: {:error, :out_of_iron}
 
-  field :x, :integer, default: 0
-  field :y, :integer, default: 0
-  field :energy, :integer, default: 10, min: 0
-  field :notes, :list, default: [], public: false
-
-  command :walk, params: [dx: :integer]
-  runtime :on_demand, idle_timeout: 5_000
-
-  @impl true
-  def handle_command(:walk, %{dx: dx}, ctx) do
-    ctx
-    |> set(:x, ctx.state.x + dx)
-    |> set(:energy, ctx.state.energy - abs(dx))
-    |> schedule(:rest, after: 10_000)
-  end
-
-  @impl true
-  def handle_event(:rest, _, ctx), do: set(ctx, :energy, 10)
-
-  @impl true
-  def handle_message(:note, %{text: text}, ctx) do
-    set(ctx, :notes, [text | ctx.state.notes])
-  end
-end
-
-defmodule Demo.Park do
-  use EntiaWorld.World, version: 1
-  space :cartesian, dimensions: 2, cell_size: 16
-  actor Demo.Agent
+def handle_command(:craft, %{player_id: id}, ctx) do
+  ctx
+  |> set(:iron, ctx.state.iron - 1)
+  |> deliver({:player, id}, :sword_ready, %{item: "Dawnblade"}, after: 2_000)
 end
 ```
 
-```elixir
-alias EntiaWorld.{Actor, World}
-id = Base.encode16(:crypto.strong_rand_bytes(8))
-{:ok, world} = EntiaWorld.create(Demo.Park, id: id, projection: [:x, :y, :energy])
-{:ok, a} = World.create_actor(world, Demo.Agent, id: 1)
-{:ok, b} = World.create_actor(world, Demo.Agent, id: 2, x: 17)
+The forge processes the two orders in sequence. **Spending the ingot and queuing the sword happen in one commit.** The delivery is addressed to the player’s persistent ID. When it comes due, EntiaWorld wakes the player actor, adds the sword to its inventory, and acknowledges the message in a second commit.
 
-nil = Actor.whereis(a)
-{:ok, preview} = Actor.simulate(a, :walk, dx: 4)
-6 = preview.state.energy
-:ok = Actor.command(a, :walk, dx: 4)
-{:ok, _revision} = Actor.send(b, :note, text: "Meet at the gate")
-
-{:ok, rows} = World.observe(world, as: a, radius: 15, fields: [:x, :energy], limit: 20)
-IO.inspect(rows)
-IO.inspect(World.cached_cells(world))
-
-:ok = EntiaWorld.close(world)
-{:ok, reopened} = EntiaWorld.create(Demo.Park, id: id)
-{:ok, current} = World.get(reopened, {:agent, 1})
-4 = current.state.x
-:ok = EntiaWorld.close(reopened)
-```
-
-`Actor.simulate/4` esegue la logica e le leggi senza scrivere. `Actor.command/4` rilegge lo stato corrente e salva la transizione. Dopo cinque secondi di inattività il processo termina. Alla scadenza EntiaDB risveglia l'attore per ripristinare l'energia, anche se il mondo è stato chiuso e poi riaperto.
-
-## Cosa resta in memoria
-
-| Modalità | Ciclo di vita |
-| --- | --- |
-| `runtime :passive` | Dati ed effetti spaziali consultabili senza PID |
-| `runtime :on_demand` | Attivazione al primo comando o messaggio pronto, poi arresto dopo `idle_timeout` |
-| `runtime :resident` | Avvio alla creazione e alla riapertura, ibernazione durante le pause |
-
-Ogni attore ha un indirizzo `{tipo, id}` nel mondo. Il Registry risolve il PID sul nodo. Il processo conserva il lease e i soli dati locali scelti dal modulo. EntiaDB mantiene lo stato autorevole. Le letture di `World` non attivano gli attori.
-
-### Caricare solo le celle visibili
-
-```elixir
-{:ok, world} = EntiaWorld.create(Demo.Park,
-  id: "park",
-  projection: [:x, :y, :energy],
-  cache_cells: 32,
-  cache_idle: 30_000
-)
-
-[] = EntiaWorld.World.cached_cells(world)
-:ok = EntiaWorld.close(world)
-```
-
-- `World.observe/2` interroga l'indice nativo, scarta le celle vuote e apre una proiezione ETS compressa per ogni cella consultata. I lettori la condividono. Al raggiungimento del limite esce una delle celle usate meno di recente. Una verifica periodica libera quelle rimaste inattive per almeno `cache_idle` millisecondi.
-- La proiezione predefinita contiene `x` e `y`. `projection: nil` disattiva la cache. `World.sync_projection/1` attende le celle già aperte. Le letture di visualizzazione possono seguire un commit con ritardo. `fresh: true` usa direttamente il database.
-- Un modulo `visibility MyPolicy` implementa `visible?(viewer, candidate)`. In presenza di una policy l'osservazione legge i record autorevoli prima di filtrare i campi. `public: false` esclude un campo dai risultati. L'applicazione deve autenticare il richiedente prima di selezionare `as:`.
-- `World.nearby/3` restituisce attori completi. Il raggio è esatto, con un massimo di 256 celle candidate e 1.000 risultati. Una vista che attraversa più celle può includere revisioni diverse.
-- Per un consumatore backend che richiede una revisione precisa usa `World.snapshot(world, at: {x, y}, fields: [:x, :y])` e `World.subscribe/2` con le stesse opzioni e `since: revision`. I dati nativi sono riservati al backend. Conferma gli aggiornamenti con `EntiaDB.demand(sub)` e riparti dallo snapshot dopo `:resync_required`. La finestra predefinita è di 128 messaggi.
-
-## Estendere un mondo
-
-- `use EntiaWorld.Ability, requires: [:energy]` permette di condividere campi, comandi e leggi. `ability Movement, speed: 2` rende disponibile `ctx.opts[:speed]` al gestore. Le collisioni tra campi o comandi e gli handler mancanti falliscono in compilazione.
-- `law MyLaw` richiama `validate(ctx, opts)` prima del commit. Restituisci `:ok` o `{:error, reason}`. `ctx.before`, `ctx.state` e `ctx.changes` descrivono stato precedente, proposta e campi modificati.
-- `belongs_to :team` crea il campo `team_id` e un gruppo EntiaDB. Il tipo `:team` dichiara `has_many :agent` e legge i membri con `World.children(team, :agent)`. Ogni attore conserva il proprio lease. Le regole di rimozione dei figli spettano al gioco.
-- `mission :work, MyMission` collega `start/2` e `handle_event/3`. `phase(ctx, :returning, after: 500, data: data)` salva avanzamento e scadenza. `complete(ctx)` chiude la missione. Ogni attore può avere una missione attiva.
-- `emits :signal, radius: 10` e `reacts_to :signal` descrivono effetti locali. `World.effects(actor)` restituisce le sorgenti compatibili alla distanza corretta. La logica applicativa decide come reagire.
-- `Actor.actions(actor, principal)` e `Actor.missions(actor, principal)` espongono le opzioni consentite da `authorize/3`. I comandi ricontrollano i permessi sullo stato corrente. `Actor.send/4`, `Actor.event/4`, snapshot e subscription sono API interne fidate.
-
-## Consegna e recupero
-
-Dentro un callback usa `deliver(ctx, {:agent, 2}, :note, text: "Ready")` per spedire un messaggio nella stessa transazione dello stato. Il mittente diventa `ctx.from` sul destinatario. Il commit include anche la conferma del messaggio in elaborazione. Le modifiche ordinarie usano `:patch`. I conflitti di revisione consentono due nuovi tentativi. Evita effetti esterni nei callback.
-
-Un crash prima del commit lascia il messaggio in coda. Un rifiuto esplicito registra il lavoro nella collezione `ew_failure` e conferma la ricezione. Il callback `handle_info/2` gestisce i messaggi OTP locali, che possono andare persi. La rimozione cancella la mailbox e conserva una traccia persistente per impedire il riuso dell'identità.
-
-`EntiaWorld.create/2` riapre lo stesso mondo con modulo, percorso e ID uguali. La persistenza predefinita è `:durable` con WAL. `persistence: {:buffered, 25}` raggruppa le scritture su disco e può perdere gli ultimi aggiornamenti in caso di arresto improvviso. Per cambiare lo schema incrementa la versione e implementa `migrate(old_version, state)`. Usa stringhe per i valori dinamici e atomi definiti nel codice per i nomi.
-
-## Prove riproducibili
+Run the [forge demo](examples/forge.exs) from a checkout. It races both orders, closes the world, reopens it, and checks both inventories.
 
 ```sh
-mix precommit
+mix deps.get
+mix run examples/forge.exs
+```
+
+```text
+Kit claimed the last ingot. Ash got :out_of_iron.
+Closing the world with one delivery pending.
+World reopened. Kit received Dawnblade. One sword, zero pending deliveries.
+```
+
+Either player can win. The demo checks that exactly one sword exists.
+
+**Try it with 12 players.** Open the [interactive notebook](livebooks/ironvale.livemd) and choose **Evaluate all**. Change the number of players, iron supply, and sight radius. The map shows who received a sword, who was visible, and which cells entered ETS. Each round closes and reopens its own temporary database.
+
+```sh
+livebook server livebooks/ironvale.livemd
+```
+
+## What you can build
+
+| World | Give each actor a job |
+| --- | --- |
+| **MMORPG** | A boss wakes for a raid. A forge takes orders. A guild vault serializes withdrawals from a shared stash. |
+| **Persistent strategy game** | A city dispatches a convoy. The convoy sleeps between waypoints, then delivers supplies while its owner is offline. |
+| **AI sandbox** | A scout observes nearby targets, inspects permitted actions, and previews the cost of a move before committing. |
+| **Player economy** | A market accepts bids from other actors and settles an auction at its deadline, even when the seller is away. |
+| **City simulation** | A station serves arriving trains. Buildings stay on the map without a process each. Agents query just the blocks around them. |
+
+EntiaWorld runs the simulation on the server. Bring your own client, network transport, and authentication. The same world can serve a Phoenix app, a game client, or a headless simulation.
+
+## Build a realm
+
+Add EntiaWorld to `deps/0` in `mix.exs` and run `mix deps.get`. Building the native engine requires Elixir 1.20+, a compatible Erlang/OTP, Rust 1.91+, Cargo, and a native linker.
+
+```elixir
+{:entia_world, github: "elchemista/entia_world", branch: "main"}
+```
+
+### Give the player a mailbox
+
+A [player](examples/forge/player.ex) owns its inventory. The forge can send a sword without ever reading or writing that inventory.
+
+```elixir
+defmodule Ironvale.Player do
+  use EntiaWorld.Actor, type: :player
+
+  field :x, :integer, required: true
+  field :y, :integer, required: true
+  field :inventory, :list, default: [], public: false
+
+  @impl true
+  def handle_message(:sword_ready, %{item: sword}, %{from: {:forge, _}} = ctx) do
+    set(ctx, :inventory, [sword | ctx.state.inventory])
+  end
+end
+```
+
+### Put the actors on a map
+
+Register the player and the [forge](examples/forge/forge.ex) in a world. Each instance has its own EntiaDB namespace, so different realms can reuse actor IDs and coordinates.
+
+```elixir
+defmodule Ironvale.Realm do
+  use EntiaWorld.World
+  space :cartesian, cell_size: 16
+  actor Ironvale.Player
+  actor Ironvale.Forge
+end
+```
+
+To follow along in `iex -S mix` from this repository, load the three [example modules](examples/forge) and create a fresh realm.
+
+```elixir
+for name <- ~w(player forge realm), do: Code.require_file("examples/forge/#{name}.ex")
+
+alias EntiaWorld.{Actor, World}
+alias Ironvale.{Forge, Player, Realm}
+
+id = Base.encode16(:crypto.strong_rand_bytes(8))
+{:ok, world} = EntiaWorld.create(Realm, id: id, projection: [:x, :y, :iron])
+{:ok, ash} = World.create_actor(world, Player, id: "Ash", x: 15, y: 0)
+{:ok, forge} = World.create_actor(world, Forge, id: 1, x: 16, y: 0)
+```
+
+### See across a cell boundary
+
+Ash is in one cell. The forge is one step away in the next. Ask for the nearby forge’s stock, then check whether the query started its process.
+
+```elixir
+{:ok, [%{type: :forge, id: 1, iron: 1}]} =
+  World.observe(world, as: ash, type: :forge, radius: 2, fields: [:iron])
+
+nil = Actor.whereis(forge)
+[{1, 0}] = World.cached_cells(world)
+```
+
+EntiaDB finds the candidate cells. EntiaWorld checks the exact distance and projects the requested public fields. The forge stays asleep. Other observers can reuse the same compressed ETS table.
+
+### Let an agent preview a command before spending anything
+
+An AI planner, a UI preview, and a live player can use the same command. A preview runs the game rules without committing the changes or sending the sword.
+
+```elixir
+%{craft: [params: [player_id: :id]]} = Actor.actions(forge)
+{:ok, preview} = Actor.simulate(forge, :craft, player_id: ash.id)
+%{iron: 0} = preview.changes
+
+{:ok, untouched} = Actor.reload(forge)
+1 = untouched.state.iron
+
+:ok = Actor.command(forge, :craft, player_id: ash.id)
+{:error, :out_of_iron} = Actor.command(forge, :craft, player_id: ash.id)
+:ok = EntiaWorld.close(world)
+```
+
+Reopen the same module, path, and ID with `EntiaWorld.create/2` to resume pending work. A preview reserves nothing. Commands reload the current state and check permissions and laws again.
+
+## Make the cost follow the action
+
+**An actor can exist without a running process.** Choose how each type lives.
+
+| Runtime | Example | What stays active |
+| --- | --- | --- |
+| `runtime :passive` | A lighthouse emitting a signal | The database record and spatial index. No dedicated PID. |
+| `runtime :on_demand, idle_timeout: 5_000` | A merchant trading with players | One worker while busy. It stops after five idle seconds. A command or due message wakes it again. |
+| `runtime :resident` | A faction coordinating its members | A supervised process that starts when the realm opens and hibernates between bursts of activity. |
+
+On each node, the Elixir Registry resolves active actors by address. An EntiaDB lease protects writes. If a worker dies before acknowledging a durable message, another worker can claim it and resume from committed state. Ordinary OTP messages handled by `handle_info/2` are local and transient.
+
+### Load the streets players visit
+
+The display cache starts empty. `World.observe/2` opens a shared, compressed EntiaDB projection only for nonempty cells it needs. By default, it keeps up to **32 cells** and periodically releases cells idle for at least **30 seconds**. Tune `cache_cells` and `cache_idle` per world. Set `projection: nil` to disable caching.
+
+- **Rendering** — Choose fields with `projection: [:x, :y, :iron]`. Cached rows may lag behind a commit. `World.sync_projection/1` waits for currently open projections.
+- **Game decisions** — Read current records with `World.get/2` or `World.nearby/3`. Pass `fresh: true` to bypass the display cache on an observation. A radius query covers up to 256 candidate cells and 1,000 results. Different cells may reflect different revisions.
+- **Fog of war** — Define `visibility MyPolicy` and implement `visible?(viewer, candidate)`. Custom policies use authoritative records before field projection. Mark private fields with `public: false`.
+- **Live updates** — Take a cell snapshot with `World.snapshot(world, at: {x, y}, fields: [:x, :y])`. Pass the same options and `since: revision` to `World.subscribe/2`. Acknowledge updates with `EntiaDB.demand(sub)`. The default window is 128 messages. Start from a new snapshot on `:resync_required`.
+
+### Local benchmark with 500 agents
+
+| p99 latency | Direct reads | Shared cell cache |
+| --- | ---: | ---: |
+| First observation | 11.96 ms | 5.48 ms |
+| Read and move | 4.54 ms | 5.69 ms |
+| Observation after movement | 7.07 ms | **0.71 ms** |
+
+In a separate run with **10,000 additional objects outside the viewport**, ten cached cells and their directory used **126 KiB** of ETS memory. A compressed projection of the entire world with the same fields used **1.86 MiB**. That is a **93% reduction in ETS table memory**. The movement row shows the cost of maintaining the views.
+
+<details>
+<summary>Reproduce the measurements</summary>
+
+```sh
 mix run bench/world.exs 500
 EW_CACHE=off mix run bench/world.exs 500
 mix run bench/world.exs 500 10000
-mix run examples/mining.exs 500
 ```
 
-Il [benchmark](bench/world.exs) usa 500 agenti con uno storico privato di 512 interi, 32 richieste concorrenti, raggio 5, al massimo 32 risultati e scritture bufferizzate a 25 ms. La tabella riporta la mediana dei p99 di tre esecuzioni locali alternate. Il tempo di sincronizzazione tra le fasi è escluso.
+The [benchmark](bench/world.exs) runs 500 simulated agents with 32 concurrent requests, 512 private history entries per agent, radius 5, a 32-result limit, and 25 ms buffered persistence. The table shows the median p99 across three alternating local runs. Timing excludes synchronization between phases. The workload runs inside the BEAM and excludes network and rendering costs. The memory comparison covers ETS tables only. This measures a specific simulation workload and does not establish a concurrent player limit.
 
-| Fase | Lettura diretta | Cache per cella |
-| --- | ---: | ---: |
-| Prima osservazione | 11,96 ms | 5,48 ms |
-| Lettura e comando di movimento | 4,54 ms | 5,69 ms |
-| Osservazione dopo i movimenti | 7,07 ms | 0,71 ms |
+</details>
 
-Con 10.000 oggetti aggiuntivi fuori vista, 10 celle e la tabella dei riferimenti occupavano 129.168 byte in ETS. La proiezione compressa dell'intero mondo con gli stessi campi occupava 1.948.232 byte. Questa misura riguarda soltanto le tabelle ETS. I risultati dipendono dalla densità, dalla macchina e dal rapporto tra letture e scritture.
+## Build new mechanics out of existing ones
 
-L'[esempio di missione](examples/mining.exs) verifica la consegna tra attori e la conservazione delle risorse in un gruppo di partecipanti noto in anticipo. Il [documento di architettura](docs/architettura.md) conserva anche le idee per le prossime integrazioni.
+| Mechanic | EntiaWorld API |
+| --- | --- |
+| Share movement between players and NPCs | `use EntiaWorld.Ability, requires: [:energy]` lets a module contribute fields, commands, and laws. Configure it with `ability Movement, speed: 2` and read `ctx.opts[:speed]`. |
+| Enforce a rule across the realm | `law MyLaw` runs `validate(ctx, opts)` before commit. Compare `ctx.before`, `ctx.state`, and `ctx.changes`. Return `:ok` or `{:error, reason}`. |
+| Model guild membership | `belongs_to :guild` creates `guild_id` and an indexed group. Pair it with `has_many :player` and query `World.children(guild, :player)`. Members retain independent leases. |
+| Run a mission while a player is away | `mission :work, MyMission` registers `start/2` and `handle_event/3`. Save progress with `phase(ctx, :returning, after: 500, data: data)` and finish with `complete(ctx)`. Each actor has one active mission slot. |
+| Discover nearby effects | Declare `emits :signal, radius: 10` and `reacts_to :signal`. `World.effects(actor)` returns matching sources. Your game chooses the reaction. |
+| Offer actions to players and agents | Implement `authorize/3`, then call `Actor.actions(actor, principal)` and `Actor.missions(actor, principal)`. Derive the principal and observer identity from the authenticated session. |
+
+For a longer example, [send 500 workers to one shared resource](examples/mining.exs) with `mix run examples/mining.exs 500`. Follow the [mission phases](examples/mining/expedition.ex), [shared resource](examples/mining/asteroid.ex), and [capacity law](examples/mining/capacity.ex). The demo checks every delivery and the final resource total.
+
+<details>
+<summary>Persistence, retries, and trusted APIs</summary>
+
+- The default is `:durable` persistence with a write-ahead log. `persistence: {:buffered, 25}` batches disk writes and can lose recent changes on an abrupt shutdown.
+- The runtime usually patches only changed fields. A revision conflict allows two retries. Keep external effects out of callbacks and use idempotency keys for outside services.
+- A handler that explicitly rejects durable work records the failure in `ew_failure` and acknowledges the message. Removing an actor cancels its pending mail and reserves its identity against accidental reuse.
+- Increase the actor version and implement `migrate(old_version, state)` for schema changes. Use strings for dynamic values and atoms defined in code for names.
+- The demo uses trusted local callers. Keep `Actor.send/4`, `Actor.event/4`, raw snapshots, and subscriptions behind your server’s authorization boundary. Validate client input and bind commands to the authenticated player.
+
+</details>
+
+[Runtime source](lib/entia_world/runtime.ex) · [Crash recovery tests](test/entia_world_test.exs) · [Cell cache tests](test/projection_test.exs) · [Architecture notes in Italian](docs/architettura.md)

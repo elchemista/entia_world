@@ -1,0 +1,279 @@
+# Ironvale · Build a persistent MMORPG forge in Elixir
+
+```elixir
+Mix.install([
+  {:entia_world, github: "elchemista/entia_world", branch: "main"},
+  {:kino, "~> 0.14.2"}
+])
+```
+
+## What survives when the world closes?
+
+A dozen adventurers can race for a single sword. The forge has a limited supply of iron, the players can go offline, and we'll **close the world before the swords arrive**. When we reopen it, every winning player should own exactly one Dawnblade.
+
+Choose **Evaluate all** to play the first round, then change the sliders under **Run the forge**. You can also step through the cells to see how each mechanic works. Use a local Elixir 1.20+ runtime with Rust 1.91+, Cargo, and a native linker. The first run compiles EntiaDB.
+
+Each round creates a temporary database and removes it after verification. No external database, game server, or account is required.
+
+## 1 · Give each player a persistent address
+
+A player owns their inventory. The forge only knows where to send the sword. The address `{:player, 7}` keeps working after the player's OTP process has disappeared.
+
+```elixir
+defmodule Ironvale.Player do
+  use EntiaWorld.Actor, type: :player
+
+  field :x, :integer, required: true
+  field :y, :integer, required: true
+  field :inventory, :list, default: [], public: false
+
+  @impl true
+  def handle_message(:sword_ready, %{item: sword}, %{from: {:forge, _}} = ctx) do
+    set(ctx, :inventory, [sword | ctx.state.inventory])
+  end
+end
+```
+
+## 2 · Make the last ingot count
+
+One forge handles competing orders. Each successful command spends one ingot and queues a delayed delivery in a single EntiaDB transaction. Rejected orders change nothing. The two-second delay belongs to the database, so the forge can stop after 100 ms of inactivity.
+
+```elixir
+defmodule Ironvale.Forge do
+  use EntiaWorld.Actor, type: :forge
+
+  field :x, :integer, required: true
+  field :y, :integer, required: true
+  field :iron, :integer, min: 0, required: true
+  command :craft, params: [player_id: :id]
+  runtime :on_demand, idle_timeout: 100
+
+  @impl true
+  def handle_command(:craft, _, %{state: %{iron: 0}}), do: {:error, :out_of_iron}
+
+  def handle_command(:craft, %{player_id: id}, ctx) do
+    ctx
+    |> set(:iron, ctx.state.iron - 1)
+    |> deliver({:player, id}, :sword_ready, %{item: "Dawnblade"}, after: 2_000)
+  end
+end
+```
+
+## 3 · Put the forge on the edge of town
+
+The road crosses four cells. Each cell is 16 units wide. The forge sits at `x = 16` and players stand four units apart. The radius controls who the forge can see. Anyone can place a remote order in this demo.
+
+```elixir
+defmodule Ironvale.Realm do
+  use EntiaWorld.World
+  space :cartesian, cell_size: 16
+  actor Ironvale.Player
+  actor Ironvale.Forge
+end
+```
+
+## 4 · Look around, preview an order, then race
+
+Look for the two `nil` checks. Neither observing nearby players nor simulating a command starts a forge process. EntiaWorld starts it when the orders arrive. Change the radius and compare the exact list of visible players with the larger cells that the spatial index considered.
+
+```elixir
+alias EntiaWorld.{Actor, World}
+alias Ironvale.{Player, Forge, Realm}
+
+race = fn world, count, iron, radius ->
+  {:ok, forge} = World.create_actor(world, Forge, id: 1, iron: iron, x: 16, y: 0)
+
+  players = for id <- 1..count do
+    {:ok, p} = World.create_actor(world, Player, id: id, x: 4 * id, y: 0)
+    p
+  end
+
+  [] = World.cached_cells(world)
+  {:ok, visible} = World.observe(world, as: forge, type: :player, radius: radius, fields: [:x])
+  nil = Actor.whereis(forge)
+
+  {:ok, preview} = Actor.simulate(forge, :craft, player_id: 1)
+  {:ok, %{state: %{iron: ^iron}}} = Actor.reload(forge)
+  nil = Actor.whereis(forge)
+
+  results =
+    players
+    |> Task.async_stream(fn p ->
+      {p.id, Actor.command(forge, :craft, player_id: p.id)}
+    end, max_concurrency: count, ordered: false, timeout: :infinity)
+    |> Map.new(fn {:ok, result} -> result end)
+
+  winners = for {id, :ok} <- results, do: id
+  denied = for {id, {:error, :out_of_iron}} <- results, do: id
+  true = preview.changes.iron == iron - 1
+  true = length(winners) == min(count, iron)
+  true = length(winners) + length(denied) == count
+  {:ok, current} = Actor.reload(forge)
+  true = current.state.iron + length(winners) == iron
+  {:ok, stats} = EntiaDB.metrics(world.db)
+  true = stats.queued_messages == length(winners)
+
+  %{
+    players: count, radius: radius, iron: iron, left: current.state.iron,
+    pending: stats.queued_messages,
+    visible: Enum.map(visible, & &1.id), cells: World.cached_cells(world), winners: winners
+  }
+end
+
+:ok
+```
+
+## 5 · Reopen the world and audit every inventory
+
+The old processes and ETS tables are gone. The new world opens the same durable database. A subscription tells us when each delivery lands. Subscribing before reading also covers deliveries that complete as the world opens.
+
+```elixir
+audit = fn world, result ->
+  [] = World.cached_cells(world)
+  {:ok, sub} = World.subscribe(world, type: :player, fields: [:inventory])
+
+  for id <- result.winners do
+    {:ok, player} = World.get(world, {:player, id})
+
+    if player.state.inventory == [] do
+      receive do
+        {:delta, sid, _, [{:change, {:object, "player", ^id}, _, _}]} when sid == sub.id -> :ok
+      after
+        10_000 -> raise "Player #{id} is still waiting for a sword"
+      end
+    end
+  end
+
+  {:ok, players} = World.find(world, type: :player)
+  true = length(players) == result.players
+
+  for p <- players do
+    expected = if p.id in result.winners, do: ["Dawnblade"], else: []
+    ^expected = p.state.inventory
+  end
+
+  {:ok, %{queued_messages: 0}} = EntiaDB.metrics(world.db)
+  {:ok, forge} = World.get(world, {:forge, 1})
+  true = forge.state.iron == result.left
+  result
+end
+
+:ok
+```
+
+The same module, world ID, and database path identify the realm across both sessions. Each round uses its own directory, so rerunning the demo starts with a fresh supply of iron.
+
+```elixir
+play = fn %{players: players, iron: iron, radius: radius} ->
+  dir = Path.join(System.tmp_dir!(), "ironvale-#{Base.url_encode64(:crypto.strong_rand_bytes(12))}")
+  opts = [path: Path.join(dir, "game.redb"), id: "ironvale"]
+
+  session = fn fun ->
+    {:ok, world} = EntiaWorld.create(Realm, opts)
+    try do
+      fun.(world)
+    after
+      EntiaWorld.close(world)
+    end
+  end
+
+  try do
+    result = session.(fn world -> race.(world, round(players), round(iron), round(radius)) end)
+    session.(fn reopened -> audit.(reopened, result) end)
+  after
+    File.rm_rf!(dir)
+  end
+end
+
+:ok
+```
+
+## 6 · Draw the road
+
+The map uses the cells and player IDs returned by the real query. A gold marker identifies a player who received a sword. A bright cell was loaded into compressed ETS during the observation.
+
+```elixir
+draw = fn result ->
+  cells = for cell <- 0..3 do
+    loaded = {cell, 0} in result.cells
+
+    markers = for id <- 1..result.players, div(id * 4, 16) == cell do
+      winner = id in result.winners
+      visible = id in result.visible
+      """
+      <div class="person">
+        <b class="#{if winner, do: "gold"}">P#{id}</b>
+        <span>#{if winner, do: "Dawnblade", else: "No sword"}</span>
+        <small>#{if visible, do: "In sight", else: "Out of sight"}</small>
+      </div>
+      """
+    end
+
+    """
+    <section class="#{if loaded, do: "loaded"}">
+      <small>CELL #{cell} · #{if loaded, do: "CACHED", else: "COLD"}</small>
+      <h3>#{if cell == 1, do: "Forge · ", else: ""}x #{16 * cell}–#{16 * cell + 15}</h3>
+      #{if markers == [], do: "<span>Empty</span>", else: Enum.join(markers)}
+    </section>
+    """
+  end
+
+  Kino.HTML.new("""
+  <style>
+    *{box-sizing:border-box}body{margin:0;font:14px/1.5 system-ui;color:#e3ebfa;background:#101826}
+    main{padding:18px}h2,h3{margin:0 0 8px}h3{font-size:15px}p{margin:6px 0 14px}
+    .road{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(180px,100%),1fr));gap:8px}
+    section{background:#192437;padding:12px;border:1px solid #33425a;border-radius:10px}
+    small,span{color:#b4c5dc}.loaded{border-color:#47d3bb;background:#14323a}
+    .loaded>small,footer{color:#87edd9}.gold{color:#ffd47c}
+    .person{border-top:1px solid #ffffff20;padding:8px 0}
+    .person b{display:inline-block;min-width:36px}.person small{display:block}
+    footer{margin-top:14px;font-weight:600}
+  </style>
+  <main>
+    <h2>Ironvale · #{length(result.winners)} #{if length(result.winners) == 1, do: "sword", else: "swords"} delivered</h2>
+    <p>#{result.players} players · #{result.iron} ingots · #{result.left} left ·
+    #{length(result.visible)} in sight · #{length(result.cells)} cells cached</p>
+    <div class="road">#{Enum.join(cells)}</div>
+    <footer>✓ World reopened · Recovered #{result.pending} of #{result.pending} deliveries · All inventories verified</footer>
+  </main>
+  """)
+end
+
+:ok
+```
+
+## Run the forge
+
+Try **12 players, 1 ingot, radius 4**. Then increase the radius to **32**. More of the road enters the cache while the forge still has only one ingot to spend. For a surplus, try **2 players and 8 ingots**. Each run takes about two seconds.
+
+```elixir
+controls = Kino.Control.form(
+  [
+    players: Kino.Input.range("Players", min: 2, max: 12, default: 8),
+    iron: Kino.Input.range("Iron ingots", min: 1, max: 8, default: 3),
+    radius: Kino.Input.range("Sight radius", min: 0, max: 32, default: 6)
+  ],
+  submit: "Run the forge"
+)
+
+frame = Kino.Frame.new()
+
+run = fn settings ->
+  Kino.Frame.render(frame, Kino.Markdown.new("Forging swords… closing and reopening Ironvale."))
+  result = Task.async(fn -> play.(settings) end) |> Task.await(30_000)
+  Kino.Frame.render(frame, draw.(result))
+end
+
+Kino.listen(controls, fn event -> run.(event.data) end)
+run.(%{players: 8, iron: 3, radius: 6})
+Kino.Layout.grid([controls, frame])
+```
+
+## Take it further
+
+* Change the delivery delay in `Ironvale.Forge` and compare it with `idle_timeout`. Who owns the deadline?
+* Add a `:shield_ready` message to the player. Can you craft a shield with two ingots while keeping the same inventory checks?
+* For a real game, authenticate the player on the server and derive the order's recipient from that identity. The demo uses trusted local orders.
+
+Explore the [engine](https://github.com/elchemista/entia_world), [runtime tests](https://github.com/elchemista/entia_world/blob/main/test/entia_world_test.exs), and [500-agent benchmark](https://github.com/elchemista/entia_world/blob/main/bench/world.exs).
