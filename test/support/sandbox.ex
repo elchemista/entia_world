@@ -1,4 +1,5 @@
 defmodule Playground.Sandbox do
+  @moduledoc false
   use EntiaWorld.World
   alias Playground.{Beacon, Counter, Policy, Resident}
   space :cartesian, cell_size: 10

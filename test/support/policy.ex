@@ -1,4 +1,5 @@
 defmodule Playground.Policy do
+  @moduledoc false
   @behaviour EntiaWorld.Law
   @impl true
   def validate(%{state: %{value: v}}, opts) do

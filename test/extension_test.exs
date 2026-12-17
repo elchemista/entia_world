@@ -62,6 +62,34 @@ defmodule EntiaWorld.ExtensionTest do
     assert {:ok, [%{source: {:fair, 2}}]} = World.effects(a)
   end
 
+  test "a law can reject a move after the market bonus without changing cells", %{opts: opts} do
+    w = open(City, opts)
+    {:ok, courier} = World.create_actor(w, Courier, id: "ada", x: 0, gold: 5)
+    {:ok, market} = World.create_actor(w, Market, id: 2, x: 17, reach: 0)
+    assert {:error, :audit} = Actor.simulate(courier, :move, x: 17)
+    assert {:error, :audit} = Actor.command(courier, :move, x: 17)
+    assert {:ok, ^courier} = Actor.reload(courier)
+    assert {:ok, [^courier]} = World.nearby(w, {0, 0}, radius: 0)
+    assert {:ok, [^market]} = World.nearby(w, {17, 0}, radius: 0)
+    assert :ok = Actor.command(courier, :move, x: 16)
+    assert {:ok, %{state: %{gold: 5, x: 16}}} = Actor.reload(courier)
+  end
+
+  test "cached observations filter traits before the result limit", %{opts: opts} do
+    w = open(City, opts)
+    {:ok, courier} = World.create_actor(w, Courier, id: 1)
+    {:ok, _} = World.create_actor(w, Fair, id: 2)
+    {:ok, market} = World.create_actor(w, Market, id: 3)
+    query = [as: courier, radius: 1, limit: 1, trait: :tradable]
+    assert {:ok, [%{id: 3, type: :market}]} = World.observe(w, query)
+    assert {:ok, 1} = World.sync_projection(w)
+    assert :ok = World.remove_actor(w, Actor.address(market))
+    assert {:ok, 1} = World.sync_projection(w)
+    assert {:ok, []} = World.observe(w, query)
+    assert {:ok, []} = World.observe(w, [fresh: true] ++ query)
+    assert is_nil(Actor.whereis(courier))
+  end
+
   test "rulesets are scoped to one saved instance and affect preview, commands and mail", %{
     opts: opts
   } do

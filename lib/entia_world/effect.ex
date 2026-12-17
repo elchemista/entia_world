@@ -123,12 +123,14 @@ defmodule EntiaWorld.Effect do
             name == effect.name and not is_nil(fun),
             do: {module, fun, effect}
 
-      Enum.reduce_while(callbacks, {:ok, ctx}, fn {module, fun, effect}, {:ok, current} ->
-        case Transition.normalize(apply(module, fun, [effect, current])) do
-          {:ok, %Transition{removal: nil}} = result -> {:cont, result}
-          result -> {:halt, result}
-        end
-      end)
+      Enum.reduce_while(callbacks, {:ok, ctx}, &react_to/2)
+    end
+  end
+
+  defp react_to({module, fun, effect}, {:ok, current}) do
+    case Transition.normalize(apply(module, fun, [effect, current])) do
+      {:ok, %Transition{removal: nil}} = result -> {:cont, result}
+      result -> {:halt, result}
     end
   end
 end

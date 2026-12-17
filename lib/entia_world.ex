@@ -6,7 +6,9 @@ defmodule EntiaWorld do
   """
   alias EntiaWorld.{Instance, World}
 
-  @spec create(module(), keyword()) :: {:ok, World.t()} | {:error, term()}
+  @type result(value) :: {:ok, value} | {:error, term()}
+
+  @spec create(module(), keyword()) :: result(World.t())
   def create(module, opts \\ []) do
     opts =
       Keyword.validate!(opts, [

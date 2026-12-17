@@ -109,15 +109,19 @@ defmodule EntiaWorld.Runtime do
 
   @impl true
   def handle_continue(:activate, state) do
-    with {:ok, actor} <- World.get(state.world, state.address) do
-      local =
-        if function_exported?(state.module, :handle_activate, 2),
-          do: state.module.handle_activate(actor.state, Engine.context(actor, nil))
+    case World.get(state.world, state.address) do
+      {:ok, actor} ->
+        local =
+          if function_exported?(state.module, :handle_activate, 2),
+            do: state.module.handle_activate(actor.state, Engine.context(actor, nil))
 
-      active(%{state | local: local})
-    else
-      {:error, :not_found} -> {:stop, :normal, state}
-      {:error, reason} -> {:stop, reason, state}
+        active(%{state | local: local})
+
+      {:error, :not_found} ->
+        {:stop, :normal, state}
+
+      {:error, reason} ->
+        {:stop, reason, state}
     end
   end
 

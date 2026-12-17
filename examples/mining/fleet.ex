@@ -1,4 +1,5 @@
 defmodule Mining.Fleet do
+  @moduledoc "Accepts ore from its assigned asteroid and resumes the return journey."
   use EntiaWorld.Actor, type: :fleet
   ability Examples.Position
   field :capacity, :integer, default: 2, min: 1

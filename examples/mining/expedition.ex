@@ -1,4 +1,5 @@
 defmodule Mining.Expedition do
+  @moduledoc "Persists the journey to the asteroid, extraction, return and unloading."
   @behaviour EntiaWorld.Mission
   import EntiaWorld.Transition
 

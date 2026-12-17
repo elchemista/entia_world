@@ -1,4 +1,5 @@
 defmodule Playground.Bonus do
+  @moduledoc false
   use EntiaWorld.Ability, traits: [:trader]
   reacts_to Playground.Festival, with: :double
   @behaviour EntiaWorld.Mission

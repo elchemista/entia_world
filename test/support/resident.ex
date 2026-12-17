@@ -1,4 +1,5 @@
 defmodule Playground.Resident do
+  @moduledoc false
   use EntiaWorld.Actor, type: :resident
   runtime :resident, idle_timeout: 10
   has_many :counter

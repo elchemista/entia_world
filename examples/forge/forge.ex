@@ -1,4 +1,5 @@
 defmodule Ironvale.Forge do
+  @moduledoc "Spends an ingot and queues delivery of a sword in the same commit."
   use EntiaWorld.Actor, type: :forge
 
   field :x, :integer, required: true

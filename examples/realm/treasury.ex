@@ -1,4 +1,5 @@
 defmodule Realm.Treasury do
+  @moduledoc "Collects gold and applies market bonuses at the empire’s position."
   use EntiaWorld.Ability, traits: [:trader], requires: [:x, :y]
 
   field :gold, :integer, min: 0, default: 0

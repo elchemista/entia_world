@@ -1,4 +1,5 @@
 defmodule Realm.Market do
+  @moduledoc "A passive market whose reach sets the radius of its effect."
   use EntiaWorld.Actor, type: :market
   runtime :passive
   ability Examples.Position

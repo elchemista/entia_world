@@ -1,4 +1,5 @@
 defmodule Playground.Addition do
+  @moduledoc false
   use EntiaWorld.Ability, requires: [:value]
 
   field :steps, :integer, default: 0

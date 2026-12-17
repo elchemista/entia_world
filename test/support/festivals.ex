@@ -1,4 +1,5 @@
 defmodule Playground.Festivals do
+  @moduledoc false
   use EntiaWorld.Extension
   actor Playground.Fair
   actor Realm.Market

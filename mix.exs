@@ -8,7 +8,15 @@ defmodule EntiaWorld.MixProject do
       elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
       elixirc_paths: elixirc_paths(Mix.env()),
-      aliases: [precommit: ["format --check-formatted", "compile --warnings-as-errors", "test"]],
+      aliases: [
+        precommit: [
+          "format --check-formatted",
+          "compile --warnings-as-errors",
+          "test",
+          "credo --strict",
+          "dialyzer"
+        ]
+      ],
       deps: deps()
     ]
   end
@@ -24,6 +32,10 @@ defmodule EntiaWorld.MixProject do
   defp elixirc_paths(_), do: ["lib"]
 
   defp deps do
-    [{:entia_db, github: "elchemista/entia_db", branch: "master"}]
+    [
+      {:entia_db, github: "elchemista/entia_db", branch: "master"},
+      {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
+      {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false}
+    ]
   end
 end

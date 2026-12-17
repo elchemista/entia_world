@@ -7,8 +7,20 @@ defmodule EntiaWorld.Actor do
   alias EntiaWorld.{Definition, Engine, Runtime, Store, Transition, World}
 
   defstruct [:world, :type, :id, :revision, :version, :state, :mission, migrated: false]
-  @type t :: %__MODULE__{}
-  @type address :: {atom(), integer() | String.t()}
+
+  @type t :: %__MODULE__{
+          world: World.t(),
+          type: atom(),
+          id: EntiaDB.key(),
+          state: map(),
+          revision: EntiaDB.revision() | nil,
+          version: pos_integer() | nil,
+          mission: map() | nil,
+          migrated: boolean()
+        }
+  @type address :: {atom(), EntiaDB.key()}
+  @type params :: map() | keyword()
+  @type response :: :ok | EntiaWorld.result(term())
 
   @callback handle_create(map(), Transition.t()) :: Transition.result()
   @callback handle_activate(map(), Transition.t()) :: term()
@@ -93,21 +105,31 @@ defmodule EntiaWorld.Actor do
     end
   end
 
+  @spec address(t() | Transition.t()) :: address()
   def address(actor), do: {actor.type, actor.id}
   def definition(actor), do: World.definition!(actor.world, actor.type)
+
   @doc "Capabilities inherited from the actor and all its abilities."
   def traits(actor), do: definition(actor).traits
 
   @doc "Check a capability without matching on actor type."
   def has_trait?(actor, trait), do: trait in traits(actor)
+
+  @spec reload(t()) :: EntiaWorld.result(t())
   def reload(actor), do: World.get(actor.world, address(actor))
+
   @doc "An OTP name scoped to the open world. It resolves the replacement PID after a crash."
+  @spec via(t()) :: GenServer.name()
   def via(actor), do: via(actor.world, address(actor))
 
   @doc "Resolve an actor by its world and address without loading a snapshot."
+  @spec via(World.t(), address()) :: GenServer.name()
   def via(world, address), do: {:via, Registry, {EntiaWorld.Registry, {world.db, address}}}
 
+  @spec whereis(t()) :: pid() | nil
   def whereis(actor), do: whereis(actor.world, address(actor))
+
+  @spec whereis(World.t(), address()) :: pid() | nil
   def whereis(world, address), do: GenServer.whereis(via(world, address))
 
   @doc """
@@ -117,7 +139,10 @@ defmodule EntiaWorld.Actor do
   """
   def call(actor, request), do: Runtime.request(actor, request)
 
+  @spec activate(t()) :: EntiaWorld.result(pid())
   def activate(actor), do: Runtime.activate(actor.world, address(actor))
+
+  @spec deactivate(t()) :: :ok | {:error, :resident}
   def deactivate(actor), do: Runtime.deactivate(actor)
 
   def subscribe(actor, opts \\ []),
@@ -136,14 +161,17 @@ defmodule EntiaWorld.Actor do
         do: name
   end
 
+  @spec command(t(), atom(), params(), keyword()) :: response()
   def command(actor, name, params \\ %{}, opts \\ []) do
     Runtime.call(actor, {:command, name, Map.new(params), opts[:as]})
   end
 
+  @spec start_mission(t(), atom(), params(), keyword()) :: response()
   def start_mission(actor, name, params \\ %{}, opts \\ []) do
     Runtime.call(actor, {:start, name, Map.new(params), opts[:as]})
   end
 
+  @spec simulate(t(), atom(), params(), keyword()) :: EntiaWorld.result(Transition.t())
   def simulate(actor, name, params \\ %{}, opts \\ []) do
     with {:ok, current} <- reload(actor) do
       Engine.prepare(current, {:command, name, Map.new(params), opts[:as]}, nil, opts[:now])
@@ -151,10 +179,12 @@ defmodule EntiaWorld.Actor do
   end
 
   @doc "Queues durable work. Use deliver/5 inside a transition for atomic delivery."
+  @spec send(t(), atom(), params(), keyword()) :: EntiaWorld.result(EntiaDB.revision())
   def send(actor, name, payload \\ %{}, opts \\ []) do
     Store.enqueue(actor, :message, name, Map.new(payload), opts)
   end
 
+  @spec event(t(), atom(), params(), keyword()) :: EntiaWorld.result(EntiaDB.revision())
   def event(actor, name, payload \\ %{}, opts \\ []) do
     Store.enqueue(actor, :event, name, Map.new(payload), opts)
   end

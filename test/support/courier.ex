@@ -1,4 +1,5 @@
 defmodule Playground.Courier do
+  @moduledoc false
   use EntiaWorld.Actor, type: :empire
   ability Examples.Position
   ability Realm.Treasury

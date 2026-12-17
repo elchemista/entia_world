@@ -69,6 +69,42 @@ defmodule EntiaWorld.ResidentTest do
     assert {:ok, %{state: %{gold: 7}}} = Actor.reload(a)
   end
 
+  test "concurrent commands share a resident and every collection survives", %{empire: a} do
+    pid = Actor.whereis(a)
+
+    results =
+      Task.async_stream(
+        1..32,
+        fn _ ->
+          {:ok, worker} = Actor.activate(a)
+          {worker, Actor.command(a, :collect, gold: 1)}
+        end,
+        max_concurrency: 8,
+        timeout: :infinity
+      )
+
+    Enum.each(results, fn result -> assert {:ok, {^pid, :ok}} = result end)
+    assert {:ok, %{state: %{gold: 32}}} = Actor.reload(a)
+    assert 0 == Actor.call(a, :sessions)
+  end
+
+  test "retiring a batch of empires leaves their neighbors supervised", %{w: w, empire: a} do
+    survivor = Actor.whereis(a)
+
+    for id <- 1..10 do
+      {:ok, other} = World.create_actor(w, Empire, id: id)
+      pid = Actor.whereis(other)
+      ref = Process.monitor(pid)
+      assert :ok = World.remove_actor(w, Actor.address(other))
+      assert_receive {:DOWN, ^ref, :process, ^pid, :shutdown}, 2_000
+      assert is_nil(Actor.whereis(other))
+    end
+
+    assert %{active: 1} = DynamicSupervisor.count_children(w.supervisor)
+    assert survivor == Actor.whereis(a)
+    assert :ok = Actor.command(a, :collect, gold: 1)
+  end
+
   test "an ordinary OTP stop also restarts a resident", %{empire: a, w: w} do
     name = Actor.via(a)
     pid = GenServer.whereis(name)

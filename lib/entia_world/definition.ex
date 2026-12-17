@@ -74,46 +74,44 @@ defmodule EntiaWorld.Definition do
   end
 
   def component(mod) do
-    fields =
-      for {name, type, opts} <- list(mod, :fields) do
-        if identifier!(name) in @reserved or type not in @types do
-          raise ArgumentError, "invalid field #{name} of type #{type}"
-        end
-
-        opts = Keyword.validate!(opts, [:required, :default, :min, :max, :in, :public])
-
-        if Keyword.has_key?(opts, :default) and not valid?(type, opts[:default], opts) do
-          raise ArgumentError, "invalid default for #{name}"
-        end
-
-        {name, {type, opts}}
-      end
-
-    commands =
-      for {name, opts} <- list(mod, :commands) do
-        fun = Keyword.get(opts, :with, :handle_command)
-
-        for {key, type} <- Keyword.get(opts, :params, []) do
-          unless is_atom(key) and type in @types,
-            do: raise(ArgumentError, "invalid parameter #{inspect(key)}")
-        end
-
-        unless Module.defines?(mod, {fun, 3}, :def) do
-          raise ArgumentError, "missing #{inspect(mod)}.#{fun}/3 for #{inspect(name)}"
-        end
-
-        {identifier!(name), {mod, fun, Keyword.delete(opts, :with)}}
-      end
-
     %{
-      fields: fields,
-      commands: commands,
+      fields: Enum.map(list(mod, :fields), &field_spec!/1),
+      commands: Enum.map(list(mod, :commands), &command_spec!(mod, &1)),
       laws: list(mod, :laws),
       traits: list(mod, :traits),
       missions: list(mod, :missions),
       emits: list(mod, :emitters),
       reactions: EntiaWorld.Effect.reactions!(mod, list(mod, :reactions))
     }
+  end
+
+  defp field_spec!({name, type, opts}) do
+    if identifier!(name) in @reserved or type not in @types do
+      raise ArgumentError, "invalid field #{name} of type #{type}"
+    end
+
+    opts = Keyword.validate!(opts, [:required, :default, :min, :max, :in, :public])
+
+    if Keyword.has_key?(opts, :default) and not valid?(type, opts[:default], opts) do
+      raise ArgumentError, "invalid default for #{name}"
+    end
+
+    {name, {type, opts}}
+  end
+
+  defp command_spec!(mod, {name, opts}) do
+    fun = Keyword.get(opts, :with, :handle_command)
+
+    for {key, type} <- Keyword.get(opts, :params, []) do
+      unless is_atom(key) and type in @types,
+        do: raise(ArgumentError, "invalid parameter #{inspect(key)}")
+    end
+
+    unless Module.defines?(mod, {fun, 3}, :def) do
+      raise ArgumentError, "missing #{inspect(mod)}.#{fun}/3 for #{inspect(name)}"
+    end
+
+    {identifier!(name), {mod, fun, Keyword.delete(opts, :with)}}
   end
 
   def actor(mod) do
@@ -146,15 +144,7 @@ defmodule EntiaWorld.Definition do
       callback!(mission, :handle_event, 3)
     end
 
-    {mode, timeout} = Module.get_attribute(mod, :runtime)
-
-    unless mode in [:passive, :on_demand, :resident] and is_integer(timeout) and timeout > 0 do
-      raise ArgumentError, "invalid runtime in #{inspect(mod)}"
-    end
-
-    if mode == :passive and (map_size(commands) > 0 or map_size(missions) > 0) do
-      raise ArgumentError, "a passive actor cannot process commands or missions"
-    end
+    {mode, timeout} = runtime!(mod, commands, missions)
 
     emits = EntiaWorld.Effect.emitters!(Enum.flat_map(components, & &1.emits), fields)
     reactions = Enum.flat_map(components, & &1.reactions)
@@ -176,6 +166,20 @@ defmodule EntiaWorld.Definition do
       mode: mode,
       idle_timeout: timeout
     }
+  end
+
+  defp runtime!(mod, commands, missions) do
+    {mode, timeout} = Module.get_attribute(mod, :runtime)
+
+    unless mode in [:passive, :on_demand, :resident] and is_integer(timeout) and timeout > 0 do
+      raise ArgumentError, "invalid runtime in #{inspect(mod)}"
+    end
+
+    if mode == :passive and (map_size(commands) > 0 or map_size(missions) > 0) do
+      raise ArgumentError, "a passive actor cannot process commands or missions"
+    end
+
+    {mode, timeout}
   end
 
   # Only called with types from the compiled catalog.
@@ -212,16 +216,13 @@ defmodule EntiaWorld.Definition do
 
   def validate(fields, state) when is_map(state) do
     case Map.keys(state) -- Map.keys(fields) do
-      [] ->
-        Enum.reduce_while(fields, :ok, fn {key, {type, opts}}, _ ->
-          if valid?(type, Map.get(state, key), opts),
-            do: {:cont, :ok},
-            else: {:halt, {:error, {:invalid_field, key}}}
-        end)
-
-      [key | _] ->
-        {:error, {:unknown_field, key}}
+      [] -> Enum.find_value(fields, :ok, &field_error(&1, state))
+      [key | _] -> {:error, {:unknown_field, key}}
     end
+  end
+
+  defp field_error({key, {type, opts}}, state) do
+    unless valid?(type, Map.get(state, key), opts), do: {:error, {:invalid_field, key}}
   end
 
   defp valid?(_, nil, opts), do: not Keyword.get(opts, :required, false)

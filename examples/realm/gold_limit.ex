@@ -1,4 +1,5 @@
 defmodule Realm.GoldLimit do
+  @moduledoc "Caps the treasury balance before the proposed change is validated."
   use EntiaWorld.Law, requires: [:gold]
 
   @impl true

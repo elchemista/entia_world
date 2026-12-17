@@ -10,6 +10,10 @@ Add EntiaWorld to `deps/0` in `mix.exs` and run `mix deps.get`. Building the nat
 {:entia_world, github: "elchemista/entia_world", branch: "main"}
 ```
 
+## Check a local checkout
+
+Run `mix deps.get` and `mix precommit` in the EntiaWorld repository. The alias checks formatting, treats compiler warnings as errors, runs the game and engine tests, then runs `mix credo --strict` and `mix dialyzer`. The first Dialyzer run builds a local type lookup table. Both tools are development and test dependencies.
+
 ## From the duel to the API
 
 The [Crypt world](../examples/crypt/crypt.ex) declares three actor types. In the [runnable duel](../examples/crypt.exs), each call to `World.create_actor/3` takes a unique integer or string `id` for that type and returns `{:ok, actor}`. Pass `Actor.address(skeleton)` as the target so the knight can send a hit even if the skeleton has no worker.

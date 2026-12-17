@@ -1,4 +1,5 @@
 defmodule Crypt.Skeleton do
+  @moduledoc "Takes additional damage near a shrine and rewards its attacker on defeat."
   use EntiaWorld.Actor, type: :skeleton
   alias EntiaWorld.World
 

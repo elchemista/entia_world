@@ -1,4 +1,5 @@
 defmodule Bench.Agent do
+  @moduledoc "Moves on the grid while keeping its history private."
   use EntiaWorld.Actor, type: :agent
   field :x, :integer, required: true
   field :y, :integer, required: true

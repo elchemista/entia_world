@@ -1,4 +1,4 @@
-alias Crypt.{Knight, Skeleton, Shrine}
+alias Crypt.{Knight, Shrine, Skeleton}
 alias EntiaWorld.{Actor, World}
 
 shrine_x = System.argv() |> List.first("18") |> String.to_integer()

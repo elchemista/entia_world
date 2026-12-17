@@ -40,22 +40,28 @@ defmodule EntiaWorld.Instance do
     {:ok, sup} = DynamicSupervisor.start_link(strategy: :one_for_one)
     world = %{world | supervisor: sup, owner: self()}
 
-    for {type, module} <- World.definition(world).actors, module.__actor__().mode != :passive do
-      if module.__actor__().mode == :resident do
-        {:ok, objects} = DB.members(world.db, DB.World.of_type(world.selector, type))
-
-        for {:object, _, id} <- objects do
-          {:ok, _pid} = Runtime.activate(world, {type, id})
-        end
-      else
-        {:ok, _} =
-          DB.on_ready(world.db, type, fn {:actor, _, id} ->
-            Runtime.activate(world, {type, id})
-          end)
-      end
+    for {type, module} <- World.definition(world).actors do
+      start_type(world, type, module.__actor__().mode)
     end
 
     {:ok, world}
+  end
+
+  defp start_type(_, _, :passive), do: :ok
+
+  defp start_type(world, type, :resident) do
+    {:ok, objects} = DB.members(world.db, DB.World.of_type(world.selector, type))
+
+    for {:object, _, id} <- objects do
+      {:ok, _pid} = Runtime.activate(world, {type, id})
+    end
+  end
+
+  defp start_type(world, type, :on_demand) do
+    {:ok, _} =
+      DB.on_ready(world.db, type, fn {:actor, _, id} ->
+        Runtime.activate(world, {type, id})
+      end)
   end
 
   @impl true

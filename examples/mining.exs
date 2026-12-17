@@ -48,13 +48,15 @@ try do
     {:ok, %{state: %{stock: 2, cargo: 0, x: 0}, mission: nil}} = Actor.reload(fleet)
   end
 
-  IO.inspect(%{
+  metrics = %{
     fleets: count,
     ore_delivered: count * 2,
     elapsed_ms: elem(List.last(arrivals), 1),
     beam_mib: Float.round(:erlang.memory(:total) / 1_048_576, 2),
     ets_mib: Float.round(:erlang.memory(:ets) / 1_048_576, 2)
-  })
+  }
+
+  IO.puts("Mining results  #{inspect(metrics)}")
 after
   EntiaWorld.close(world)
   File.rm_rf!(path)

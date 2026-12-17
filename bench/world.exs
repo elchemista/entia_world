@@ -16,18 +16,17 @@ sample = fn label ->
   mib = fn bytes -> Float.round(bytes / 1_048_576, 2) end
   {:ok, db} = EntiaDB.metrics(world.db)
 
-  IO.inspect(
-    %{
-      beam_mib: mib.(:erlang.memory(:total)),
-      ets_mib: mib.(:erlang.memory(:ets)),
-      actor_mib: mib.(Enum.sum(for s <- stats, s, do: s[:memory])),
-      active: length(workers),
-      cached_cells: length(World.cached_cells(world)),
-      pending: db.queued_messages,
-      max_inbox: Enum.max([0 | for(s <- stats, s, do: s[:message_queue_len])])
-    },
-    label: label
-  )
+  metrics = %{
+    beam_mib: mib.(:erlang.memory(:total)),
+    ets_mib: mib.(:erlang.memory(:ets)),
+    actor_mib: mib.(Enum.sum(for s <- stats, s, do: s[:memory])),
+    active: length(workers),
+    cached_cells: length(World.cached_cells(world)),
+    pending: db.queued_messages,
+    max_inbox: Enum.max([0 | for(s <- stats, s, do: s[:message_queue_len])])
+  }
+
+  IO.puts("#{label}  #{inspect(metrics)}")
 end
 
 run = fn label, items, fun ->
@@ -49,14 +48,13 @@ run = fn label, items, fun ->
 
   ms = (System.monotonic_time(:microsecond) - start) / 1000
 
-  IO.inspect(
-    %{
-      wall_ms: ms,
-      p50_us: Enum.at(times, ceil(count * 0.50) - 1),
-      p99_us: Enum.at(times, ceil(count * 0.99) - 1)
-    },
-    label: label
-  )
+  metrics = %{
+    wall_ms: ms,
+    p50_us: Enum.at(times, ceil(count * 0.50) - 1),
+    p99_us: Enum.at(times, ceil(count * 0.99) - 1)
+  }
+
+  IO.puts("#{label}  #{inspect(metrics)}")
 end
 
 try do
@@ -120,15 +118,14 @@ try do
     {:ok, full} =
       EntiaDB.cache(world.db, world.selector, fields: world.projection, compressed: true)
 
-    IO.inspect(
-      %{
-        background: background,
-        cells: length(views),
-        projected_bytes: (cells + directory) * bytes,
-        whole_world_bytes: words.(full) * bytes
-      },
-      label: "ETS tables only"
-    )
+    metrics = %{
+      background: background,
+      cells: length(views),
+      projected_bytes: (cells + directory) * bytes,
+      whole_world_bytes: words.(full) * bytes
+    }
+
+    IO.puts("ETS tables only  #{inspect(metrics)}")
 
     EntiaDB.unsubscribe(full)
   end

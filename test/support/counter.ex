@@ -1,4 +1,5 @@
 defmodule Playground.Counter do
+  @moduledoc false
   use EntiaWorld.Actor, type: :counter, version: 2
   ability Playground.Addition, scale: 2
   belongs_to :resident

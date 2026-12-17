@@ -1,4 +1,5 @@
 defmodule Playground.Festival do
+  @moduledoc false
   use EntiaWorld.Effect
   targets [:empire]
   priority -1

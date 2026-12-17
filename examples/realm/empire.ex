@@ -1,4 +1,5 @@
 defmodule Realm.Empire do
+  @moduledoc "A resident actor that tracks connected sessions and receives offline tribute."
   use EntiaWorld.Actor, type: :empire
   runtime :resident
   ability Examples.Position

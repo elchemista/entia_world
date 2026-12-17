@@ -1,9 +1,9 @@
 defmodule EntiaWorldTest do
   use ExUnit.Case, async: true
   import ExUnit.CaptureLog
+  alias EntiaDB, as: DB
   alias EntiaWorld.{Actor, World}
   alias Playground.{Beacon, Counter, Resident, Sandbox}
-  alias EntiaDB, as: DB
 
   @moduletag :tmp_dir
 
@@ -140,6 +140,18 @@ defmodule EntiaWorldTest do
              Actor.command(a, :transfer, to: {:counter, 999}, amount: 4)
 
     assert {:ok, %{state: %{value: 10}}} = Actor.reload(a)
+  end
+
+  test "local terms in nested messages are refused before delivery", %{a: actor, world: w} do
+    for value <- [self(), make_ref(), fn -> :ok end] do
+      payload = %{amount: 1, data: [%{origin: {:local, value}}]}
+      assert {:error, :non_persistent_data} = Actor.send(actor, :increment, payload)
+      assert {:error, :non_persistent_data} = Actor.event(actor, :tick, payload)
+    end
+
+    assert {:ok, %{queued_messages: 0}} = DB.metrics(w.db)
+    assert is_nil(Actor.whereis(actor))
+    assert {:ok, ^actor} = Actor.reload(actor)
   end
 
   test "a command immediately after deactivation resumes the saved actor", %{a: actor} do

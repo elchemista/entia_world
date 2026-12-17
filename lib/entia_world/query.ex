@@ -12,17 +12,19 @@ defmodule EntiaWorld.Query do
   def find(world, opts) do
     with {:ok, limit} <- limit(opts),
          :ok <- known_type(world, opts[:type]) do
-      types = matching_types(world, opts)
-
-      Enum.reduce_while(types, {:ok, []}, fn type, {:ok, acc} ->
-        with {:ok, rows, _} <- DB.scan(world.db, type, limit - length(acc)),
-             {:ok, values} <- load_rows(world, type, rows) do
-          result = acc ++ values
-          if length(result) == limit, do: {:halt, {:ok, result}}, else: {:cont, {:ok, result}}
-        else
-          error -> {:halt, error}
-        end
+      Enum.reduce_while(matching_types(world, opts), {:ok, []}, fn type, {:ok, acc} ->
+        scan_type(world, type, acc, limit)
       end)
+    end
+  end
+
+  defp scan_type(world, type, acc, limit) do
+    with {:ok, rows, _} <- DB.scan(world.db, type, limit - length(acc)),
+         {:ok, values} <- load_rows(world, type, rows) do
+      result = acc ++ values
+      if length(result) == limit, do: {:halt, {:ok, result}}, else: {:cont, {:ok, result}}
+    else
+      error -> {:halt, error}
     end
   end
 
@@ -115,35 +117,11 @@ defmodule EntiaWorld.Query do
           List.keymember?(reactions, emitter.name, 0),
           do: {type, emitter}
 
-    Enum.reduce_while(sources, {:ok, []}, fn {type, emitter}, {:ok, acc} ->
-      opts = [type: type, radius: emitter.bound, limit: @max_results]
-
-      relevant? = fn source ->
-        r = radius(emitter.radius, source)
-
-        Actor.address(source) != Actor.address(target) and is_number(r) and r >= 0 and
-          distance2(source.state, {x, y}) <= r * r
-      end
-
-      case around(target.world, {x, y}, opts, nil, relevant?) do
-        {:ok, actors} ->
-          effects =
-            for source <- actors do
-              opts = Keyword.replace!(emitter.options, :radius, radius(emitter.radius, source))
-
-              %{
-                name: emitter.name,
-                source: Actor.address(source),
-                priority: emitter.priority,
-                modifiers: emitter.modifiers,
-                options: opts
-              }
-            end
-
-          {:cont, {:ok, effects ++ acc}}
-
-        error ->
-          {:halt, error}
+    sources
+    |> Enum.reduce_while({:ok, []}, fn {type, emitter}, {:ok, acc} ->
+      case sources_in_range(target, {x, y}, type, emitter) do
+        {:ok, actors} -> {:cont, {:ok, Enum.map(actors, &effect(&1, emitter)) ++ acc}}
+        error -> {:halt, error}
       end
     end)
     |> case do
@@ -153,6 +131,28 @@ defmodule EntiaWorld.Query do
   end
 
   defp influences(_), do: {:error, :no_position}
+
+  defp sources_in_range(target, point, type, emitter) do
+    opts = [type: type, radius: emitter.bound, limit: @max_results]
+
+    around(target.world, point, opts, nil, fn source ->
+      r = radius(emitter.radius, source)
+
+      Actor.address(source) != Actor.address(target) and is_number(r) and r >= 0 and
+        distance2(source.state, point) <= r * r
+    end)
+  end
+
+  defp effect(source, emitter) do
+    %{
+      name: emitter.name,
+      source: Actor.address(source),
+      priority: emitter.priority,
+      modifiers: emitter.modifiers,
+      options: Keyword.replace!(emitter.options, :radius, radius(emitter.radius, source))
+    }
+  end
+
   defp radius(value, _) when is_number(value), do: value
   defp radius(key, source), do: Map.get(source.state, key)
 
@@ -207,21 +207,18 @@ defmodule EntiaWorld.Query do
     with {:ok, limit} <- limit(opts), :ok <- known_type(world, type) do
       types = Map.new(matching_types(world, opts), &{to_string(&1), &1})
 
-      Enum.reduce_while(cells, {:ok, %{}}, fn cell, {:ok, acc} ->
-        selector = if type, do: Grid.of_type(cell, type), else: cell
+      query = %{
+        world: world,
+        view: view,
+        types: types,
+        trait: opts[:trait],
+        predicate: predicate,
+        limit: limit
+      }
 
-        with {:ok, ids} <- DB.members(world.db, selector),
-             ids =
-               if(opts[:trait],
-                 do: Enum.filter(ids, &Map.has_key?(types, elem(&1, 1))),
-                 else: ids
-               ),
-             cache = if(view && ids != [], do: Cells.get(world, cell)),
-             {:ok, found} <- batches({world, cache}, ids, types, predicate, acc, limit) do
-          if map_size(found) == limit, do: {:halt, {:ok, found}}, else: {:cont, {:ok, found}}
-        else
-          error -> {:halt, error}
-        end
+      cells
+      |> Enum.reduce_while({:ok, %{}}, fn cell, {:ok, acc} ->
+        select_cell(query, cell, type, acc)
       end)
       |> case do
         {:ok, actors} -> {:ok, Map.values(actors)}
@@ -230,33 +227,46 @@ defmodule EntiaWorld.Query do
     end
   end
 
-  defp batches(_, [], _, _, acc, _), do: {:ok, acc}
-  defp batches(_, _, _, _, acc, limit) when map_size(acc) >= limit, do: {:ok, acc}
+  defp select_cell(query, cell, type, acc) do
+    selector = if type, do: Grid.of_type(cell, type), else: cell
 
-  defp batches(source, ids, types, predicate, acc, limit) do
-    {batch, rest} = Enum.split(ids, min(limit - map_size(acc), 128))
+    with {:ok, ids} <- DB.members(query.world.db, selector),
+         ids = filter_trait(query, ids),
+         cache = if(query.view && ids != [], do: Cells.get(query.world, cell)),
+         {:ok, found} <- batches(query, ids, cache, acc) do
+      if map_size(found) == query.limit, do: {:halt, {:ok, found}}, else: {:cont, {:ok, found}}
+    else
+      error -> {:halt, error}
+    end
+  end
 
-    with {:ok, rows, _} <- fetch(source, batch) do
-      Enum.zip(batch, rows)
-      |> Enum.reduce_while({:ok, acc}, fn
-        {_, nil}, current ->
-          {:cont, current}
+  defp filter_trait(%{trait: nil}, ids), do: ids
+  defp filter_trait(query, ids), do: Enum.filter(ids, &Map.has_key?(query.types, elem(&1, 1)))
 
-        {{:object, type, id} = key, row}, {:ok, acc} = current ->
-          case load(elem(source, 0), types[type], id, row) do
-            {:ok, actor} ->
-              if predicate.(actor),
-                do: {:cont, {:ok, Map.put(acc, key, actor)}},
-                else: {:cont, current}
+  defp batches(_, [], _, acc), do: {:ok, acc}
+  defp batches(%{limit: limit}, _, _, acc) when map_size(acc) >= limit, do: {:ok, acc}
 
-            error ->
-              {:halt, error}
-          end
-      end)
-      |> case do
-        {:ok, acc} -> batches(source, rest, types, predicate, acc, limit)
-        error -> error
-      end
+  defp batches(query, ids, cache, acc) do
+    {batch, rest} = Enum.split(ids, min(query.limit - map_size(acc), 128))
+
+    with {:ok, rows, _} <- fetch({query.world, cache}, batch),
+         {:ok, acc} <-
+           Enum.zip(batch, rows) |> Enum.reduce_while({:ok, acc}, &collect(&1, &2, query)) do
+      batches(query, rest, cache, acc)
+    end
+  end
+
+  defp collect({_, nil}, current, _), do: {:cont, current}
+
+  defp collect({{:object, type, id} = key, row}, {:ok, acc} = current, query) do
+    case load(query.world, query.types[type], id, row) do
+      {:ok, actor} ->
+        if query.predicate.(actor),
+          do: {:cont, {:ok, Map.put(acc, key, actor)}},
+          else: {:cont, current}
+
+      error ->
+        {:halt, error}
     end
   end
 

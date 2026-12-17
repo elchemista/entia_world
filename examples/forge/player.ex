@@ -1,4 +1,5 @@
 defmodule Ironvale.Player do
+  @moduledoc "Accepts deliveries from the forge into a private inventory."
   use EntiaWorld.Actor, type: :player
 
   field :x, :integer, required: true

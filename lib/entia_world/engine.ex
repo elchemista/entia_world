@@ -29,9 +29,7 @@ defmodule EntiaWorld.Engine do
             {:ok, ctx}
 
           {:error, %EntiaDB.Error{code: :revision_conflict}} when retries > 0 ->
-            with {:ok, current} <- Actor.reload(actor) do
-              run(current, request, authority, message, local, retries - 1)
-            end
+            retry(actor, request, authority, message, local, retries)
 
           {:error, %EntiaDB.Error{code: :not_found}} when not is_nil(message) ->
             reject(message, :destination_removed)
@@ -45,6 +43,12 @@ defmodule EntiaWorld.Engine do
 
       error ->
         error
+    end
+  end
+
+  defp retry(actor, request, authority, message, local, retries) do
+    with {:ok, current} <- Actor.reload(actor) do
+      run(current, request, authority, message, local, retries - 1)
     end
   end
 
@@ -165,34 +169,38 @@ defmodule EntiaWorld.Engine do
   end
 
   defp transform(laws, ctx) do
-    Enum.reduce_while(laws, {:ok, ctx}, fn {module, opts}, {:ok, current} ->
-      if function_exported?(module, :apply, 2) do
-        case Transition.normalize(module.apply(current, opts)) do
-          {:ok, _} = result -> {:cont, result}
-          error -> {:halt, error}
-        end
-      else
-        {:cont, {:ok, current}}
+    Enum.reduce_while(laws, {:ok, ctx}, &apply_law/2)
+  end
+
+  defp apply_law({module, opts}, {:ok, ctx} = current) do
+    if function_exported?(module, :apply, 2) do
+      case Transition.normalize(module.apply(ctx, opts)) do
+        {:ok, _} = result -> {:cont, result}
+        error -> {:halt, error}
       end
-    end)
+    else
+      {:cont, current}
+    end
   end
 
   defp validate(spec, world, ctx, laws) do
     with :ok <- Definition.validate(spec.fields, ctx.state),
          true <- Store.data?({ctx.changes, ctx.mission, ctx.outbox, ctx.removal}),
          :ok <- Store.validate_outbox(world, ctx.outbox) do
-      Enum.reduce_while(laws, :ok, fn {module, opts}, _ ->
-        result =
-          if function_exported?(module, :validate, 2), do: module.validate(ctx, opts), else: :ok
-
-        case result do
-          :ok -> {:cont, :ok}
-          {:error, _} = error -> {:halt, error}
-        end
-      end)
+      Enum.reduce_while(laws, :ok, fn law, _ -> check_law(law, ctx) end)
     else
       false -> {:error, :non_persistent_data}
       error -> error
+    end
+  end
+
+  defp check_law({module, opts}, ctx) do
+    result =
+      if function_exported?(module, :validate, 2), do: module.validate(ctx, opts), else: :ok
+
+    case result do
+      :ok -> {:cont, :ok}
+      {:error, _} = error -> {:halt, error}
     end
   end
 end

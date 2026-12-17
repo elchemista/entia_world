@@ -78,26 +78,27 @@ defmodule EntiaWorld.Store do
         {:error, :grid_changed}
 
       true ->
-        Enum.reduce_while(stored.actors, {:ok, settings}, fn {type, old}, acc ->
-          new = schema.actors[type]
-
-          cond do
-            is_nil(new) ->
-              {:halt, {:error, {:missing_actor, type}}}
-
-            new.version < old.version ->
-              {:halt, {:error, {:actor_downgrade, type}}}
-
-            new.version > old.version and not function_exported?(new.module, :migrate, 2) ->
-              {:halt, {:error, {:missing_migration, type}}}
-
-            new.version == old.version and new.fields != old.fields ->
-              {:halt, {:error, {:schema_changed, type}}}
-
-            true ->
-              {:cont, acc}
-          end
+        Enum.find_value(stored.actors, {:ok, settings}, fn {type, old} ->
+          schema_error(type, old, schema.actors[type])
         end)
+    end
+  end
+
+  defp schema_error(type, _, nil), do: {:error, {:missing_actor, type}}
+
+  defp schema_error(type, old, new) do
+    cond do
+      new.version < old.version ->
+        {:error, {:actor_downgrade, type}}
+
+      new.version > old.version and not function_exported?(new.module, :migrate, 2) ->
+        {:error, {:missing_migration, type}}
+
+      new.version == old.version and new.fields != old.fields ->
+        {:error, {:schema_changed, type}}
+
+      true ->
+        nil
     end
   end
 
@@ -235,23 +236,18 @@ defmodule EntiaWorld.Store do
   end
 
   def validate_outbox(world, ops) do
-    Enum.reduce_while(ops, :ok, fn
-      {:emit, name, _}, _ ->
-        if String.starts_with?(to_string(name), "ew_"),
-          do: {:halt, {:error, :reserved_event}},
-          else: {:cont, :ok}
+    Enum.find_value(ops, :ok, &delivery_error(world, &1))
+  end
 
-      {_, {type, _}, _, _, _}, _ ->
-        case World.definition(world).actors[type] do
-          nil ->
-            {:halt, {:error, :unknown_actor}}
+  defp delivery_error(_, {:emit, name, _}) do
+    if String.starts_with?(to_string(name), "ew_"), do: {:error, :reserved_event}
+  end
 
-          mod ->
-            if mod.__actor__().mode == :passive,
-              do: {:halt, {:error, :passive}},
-              else: {:cont, :ok}
-        end
-    end)
+  defp delivery_error(world, {_, {type, _}, _, _, _}) do
+    case World.definition(world).actors[type] do
+      nil -> {:error, :unknown_actor}
+      mod -> if mod.__actor__().mode == :passive, do: {:error, :passive}
+    end
   end
 
   def enqueue(actor, kind, name, payload, opts) do

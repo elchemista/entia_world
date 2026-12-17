@@ -1,4 +1,5 @@
 defmodule Mining.Asteroid do
+  @moduledoc "Divides finite ore between incoming fleets and retires after the last pickup."
   use EntiaWorld.Actor, type: :asteroid
   ability Examples.Position
   field :ore, :integer, min: 0, required: true

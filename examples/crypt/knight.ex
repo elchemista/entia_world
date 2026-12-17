@@ -1,4 +1,5 @@
 defmodule Crypt.Knight do
+  @moduledoc "Spends stamina to strike and receives experience after a victory."
   use EntiaWorld.Actor, type: :knight
   ability Examples.Position
   field :stamina, :integer, default: 5, min: 0
