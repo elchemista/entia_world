@@ -6,19 +6,177 @@ Write the rules for a player, a city, or a dragon in Elixir. OTP runs each actor
 
 [**Run Ironvale in Livebook →**](https://livebook.dev/run?url=https%3A%2F%2Fgithub.com%2Felchemista%2Fentia_world%2Fblob%2Fmain%2Flivebooks%2Fironvale.livemd) · [Notebook source](livebooks/ironvale.livemd) · [500-agent benchmark](#local-benchmark-with-500-agents)
 
+## Add and remove actors while the game is running
+
+`actor Ironvale.Forge` declares a **type**. Call `World.create_actor/3` with that type and a new ID to add **one forge** to the running world. You can open a second forge for a festival and remove it later while players stay online.
+
+[Actor API at a glance](#actor-api-at-a-glance) · [Adding a new type](#adding-a-new-type) · [Install in your own game](#install-in-your-own-game)
+
+### 1. Open a world once at server startup
+
+From this repository, run `mix deps.get` and `iex -S mix`. Paste the following blocks in order. The first two lines load the [player](examples/forge/player.ex) and [forge](examples/forge/forge.ex) definitions included in the repository.
+
+```elixir
+Code.require_file("examples/forge/player.ex")
+Code.require_file("examples/forge/forge.ex")
+alias EntiaWorld.{Actor, World}
+
+defmodule Ironvale.Realm do
+  use EntiaWorld.World
+  space :cartesian, cell_size: 16
+
+  actor Ironvale.Player
+  actor Ironvale.Forge  # Declare this once, even if the town has 100 forges.
+end
+
+# Use a fresh world ID for this demo. Keep a stable ID in your game.
+id = Base.encode16(:crypto.strong_rand_bytes(8))
+{:ok, world} = EntiaWorld.create(Ironvale.Realm, id: id, projection: [:x, :y, :iron])
+
+# Both types are available. The map is still empty.
+{:ok, []} = World.find(world)
+```
+
+### 2. Spawn actors in the running world
+
+Keep the `world` handle. Call `World.create_actor/3` whenever a character joins for the first time, a building opens, or an NPC spawns.
+
+```elixir
+{:ok, ash} = World.create_actor(world, Ironvale.Player, id: "Ash", x: 15, y: 0)
+
+{:ok, town} =
+  World.create_actor(world, Ironvale.Forge, id: "town", x: 16, y: 0, iron: 10)
+
+# The festival starts while Ash is online.
+{:ok, festival} =
+  World.create_actor(world, Ironvale.Forge, id: "festival", x: 14, y: 0, iron: 2)
+```
+
+`Ironvale.Forge` is the **type**. `{:forge, "festival"}` is the **address** of one persistent actor in this world. Its **PID** is temporary. You can issue commands without knowing that PID.
+
+### 3. Use the forge, then stop its process
+
+```elixir
+# The forge exists in EntiaDB before it needs a worker.
+nil = Actor.whereis(festival)
+
+# A command starts the worker and spends one of the two ingots.
+:ok = Actor.command(festival, :craft, player_id: ash.id)
+
+# Stop just the worker. The forge stays on the map.
+:ok = Actor.deactivate(festival)
+nil = Actor.whereis(festival)
+
+# Look it up by address and use it again. The worker starts automatically.
+{:ok, saved} = World.get(world, {:forge, "festival"})
+1 = saved.state.iron
+:ok = Actor.command(saved, :craft, player_id: ash.id)
+{:error, :out_of_iron} = Actor.command(saved, :craft, player_id: ash.id)
+```
+
+An actor returned by `World.get/2` is a snapshot. Commands read the latest state. Use `Actor.reload/1` to see the result in your own process. On-demand workers also stop automatically after their idle timeout.
+
+### 4. Remove one forge when the festival ends
+
+```elixir
+:ok = World.remove_actor(world, {:forge, "festival"})
+{:error, :not_found} = World.get(world, {:forge, "festival"})
+
+# The town forge is still open with all ten ingots.
+{:ok, current} = Actor.reload(town)
+10 = current.state.iron
+```
+
+**Removal is permanent.** It cancels the removed actor’s pending mail and reserves its ID. Give next year’s festival forge a new ID. If Ash logs out, keep the player record. On the next login, use `World.get(world, {:player, "Ash"})`.
+
+### 5. See what Ash can see
+
+Ash and the town forge are one step apart, on opposite sides of a cell boundary. Only the town forge remains.
+
+```elixir
+{:ok, [%{type: :forge, id: "town", iron: 10}]} =
+  World.observe(world, as: ash, type: :forge, radius: 2, fields: [:iron])
+
+nil = Actor.whereis(town)
+[{1, 0}] = World.cached_cells(world)
+```
+
+EntiaDB finds the candidate cells. EntiaWorld checks the exact distance and projects the requested public fields. The forge stays asleep. Other observers can reuse the same compressed ETS table.
+
+### 6. Preview a command before spending anything
+
+An AI planner, a UI preview, and a live player can use the same command. A preview runs the game rules without committing the changes or sending the sword.
+
+```elixir
+%{craft: [params: [player_id: :id]]} = Actor.actions(town)
+{:ok, preview} = Actor.simulate(town, :craft, player_id: ash.id)
+%{iron: 9} = preview.changes
+
+{:ok, untouched} = Actor.reload(town)
+10 = untouched.state.iron
+
+# Close the whole world only when you're done with the demo.
+:ok = EntiaWorld.close(world)
+```
+
+To resume later, pass the same module, database path, and world ID to `EntiaWorld.create/2`. Retrieve existing actors by address. Each realm has its own EntiaDB namespace, so different realms can reuse actor IDs and coordinates.
+
+## Actor API at a glance
+
+| What you want to do | What to call |
+| --- | --- |
+| Spawn another forge during play | `World.create_actor(world, Ironvale.Forge, id: "port", x: 30, y: 5)` |
+| Find an existing forge | `World.get(world, {:forge, "town"})` |
+| Send a crafting order | `Actor.command(town, :craft, player_id: ash.id)` |
+| List up to 20 forges | `World.find(world, type: :forge, limit: 20)` |
+| Release the worker and keep the actor | `Actor.deactivate(town)` |
+| Wake the worker explicitly | `Actor.activate(town)` |
+| Permanently remove one forge | `World.remove_actor(world, {:forge, "festival"})` |
+
+## Adding a new type
+
+**Can I introduce pirates without reopening the world?** Only if `Ironvale.Pirate` is already declared. EntiaWorld compiles the list of types into the realm module. An undeclared module returns `{:error, :unknown_actor}`.
+
+1. Define `Ironvale.Pirate` with `use EntiaWorld.Actor, type: :pirate` and the fields and commands it needs.
+2. Add the new type to the realm and compile the updated modules.
+
+```diff
+ defmodule Ironvale.Realm do
+   use EntiaWorld.World
+   space :cartesian, cell_size: 16
+   actor Ironvale.Player
+   actor Ironvale.Forge
++  actor Ironvale.Pirate
+ end
+```
+
+3. Reopen the same world with the updated code. Spawn pirates during play with `World.create_actor(world, Ironvale.Pirate, id: 7)`, supplying any required fields.
+
+To retire a type, stop spawning it and remove its instances as needed. Keep its declaration in the realm. Dropping a previously saved type causes startup to return `{:error, {:missing_actor, type}}`.
+
 ## Two players. One last ingot.
 
 Ash and Kit both click **Craft** at the same forge. The winner logs out. The world shuts down with the sword still due for delivery. Who gets it when the world comes back?
 
-Here's the entire crafting rule in [Ironvale’s forge](examples/forge/forge.ex).
+The [forge](examples/forge/forge.ex) from the walkthrough implements crafting in two clauses.
 
 ```elixir
-def handle_command(:craft, _, %{state: %{iron: 0}}), do: {:error, :out_of_iron}
+defmodule Ironvale.Forge do
+  use EntiaWorld.Actor, type: :forge
 
-def handle_command(:craft, %{player_id: id}, ctx) do
-  ctx
-  |> set(:iron, ctx.state.iron - 1)
-  |> deliver({:player, id}, :sword_ready, %{item: "Dawnblade"}, after: 2_000)
+  field :x, :integer, required: true
+  field :y, :integer, required: true
+  field :iron, :integer, default: 1, min: 0
+  command :craft, params: [player_id: :id]
+
+  @impl true
+  def handle_command(:craft, _, %{state: %{iron: 0}}), do: {:error, :out_of_iron}
+
+  def handle_command(:craft, %{player_id: id}, ctx) do
+    ctx
+    |> set(:iron, ctx.state.iron - 1)
+    |> deliver({:player, id}, :sword_ready, %{item: "Dawnblade"}, after: 2_000)
+  end
 end
 ```
 
@@ -57,7 +215,7 @@ livebook server livebooks/ironvale.livemd
 
 EntiaWorld runs the simulation on the server. Bring your own client, network transport, and authentication. The same world can serve a Phoenix app, a game client, or a headless simulation.
 
-## Build a realm
+## Install in your own game
 
 Add EntiaWorld to `deps/0` in `mix.exs` and run `mix deps.get`. Building the native engine requires Elixir 1.20+, a compatible Erlang/OTP, Rust 1.91+, Cargo, and a native linker.
 
@@ -83,66 +241,6 @@ defmodule Ironvale.Player do
   end
 end
 ```
-
-### Put the actors on a map
-
-Register the player and the [forge](examples/forge/forge.ex) in a world. Each instance has its own EntiaDB namespace, so different realms can reuse actor IDs and coordinates.
-
-```elixir
-defmodule Ironvale.Realm do
-  use EntiaWorld.World
-  space :cartesian, cell_size: 16
-  actor Ironvale.Player
-  actor Ironvale.Forge
-end
-```
-
-To follow along in `iex -S mix` from this repository, load the three [example modules](examples/forge) and create a fresh realm.
-
-```elixir
-for name <- ~w(player forge realm), do: Code.require_file("examples/forge/#{name}.ex")
-
-alias EntiaWorld.{Actor, World}
-alias Ironvale.{Forge, Player, Realm}
-
-id = Base.encode16(:crypto.strong_rand_bytes(8))
-{:ok, world} = EntiaWorld.create(Realm, id: id, projection: [:x, :y, :iron])
-{:ok, ash} = World.create_actor(world, Player, id: "Ash", x: 15, y: 0)
-{:ok, forge} = World.create_actor(world, Forge, id: 1, x: 16, y: 0)
-```
-
-### See across a cell boundary
-
-Ash is in one cell. The forge is one step away in the next. Ask for the nearby forge’s stock, then check whether the query started its process.
-
-```elixir
-{:ok, [%{type: :forge, id: 1, iron: 1}]} =
-  World.observe(world, as: ash, type: :forge, radius: 2, fields: [:iron])
-
-nil = Actor.whereis(forge)
-[{1, 0}] = World.cached_cells(world)
-```
-
-EntiaDB finds the candidate cells. EntiaWorld checks the exact distance and projects the requested public fields. The forge stays asleep. Other observers can reuse the same compressed ETS table.
-
-### Let an agent preview a command before spending anything
-
-An AI planner, a UI preview, and a live player can use the same command. A preview runs the game rules without committing the changes or sending the sword.
-
-```elixir
-%{craft: [params: [player_id: :id]]} = Actor.actions(forge)
-{:ok, preview} = Actor.simulate(forge, :craft, player_id: ash.id)
-%{iron: 0} = preview.changes
-
-{:ok, untouched} = Actor.reload(forge)
-1 = untouched.state.iron
-
-:ok = Actor.command(forge, :craft, player_id: ash.id)
-{:error, :out_of_iron} = Actor.command(forge, :craft, player_id: ash.id)
-:ok = EntiaWorld.close(world)
-```
-
-Reopen the same module, path, and ID with `EntiaWorld.create/2` to resume pending work. A preview reserves nothing. Commands reload the current state and check permissions and laws again.
 
 ## Make the cost follow the action
 
