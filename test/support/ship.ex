@@ -14,6 +14,11 @@ defmodule Playground.Ship do
     ctx |> set(:port, port) |> emit(:docked, port: port, crew: 5)
   end
 
+  @impl true
+  def handle_message(:dock, params, ctx), do: dock(ctx, params)
+
+  action welcome(params, ctx), do: emit(ctx, :welcomed, params)
+
   action burn(%{fuel: fuel}, %{state: %{fuel: left}}) when fuel > left do
     {:error, :no_fuel}
   end

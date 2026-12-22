@@ -67,6 +67,9 @@ defmodule EntiaWorld.TavernTest do
     assert {:error, :sit_first} = Guest.order(ada, [dish: "stew", price: 4], as: "ada")
     :ok = Sitting.sit(ada, [chair: "a"], as: "ada")
 
+    assert {:error, {:invalid_param, :price}} =
+             Guest.order(ada, [dish: "stew", price: "4"], as: "ada")
+
     assert {:error, {:invalid_field, :coins}} =
              Guest.order(ada, [dish: "swan", price: 99], as: "ada")
 
@@ -83,6 +86,34 @@ defmodule EntiaWorld.TavernTest do
     :ok = EntiaWorld.close(w)
     w = open(path)
     eventually(fn -> state(w, {:guest, "ada"}).eaten == ["pie"] end)
+  end
+
+  test "opening an older world indexes pending dishes without duplicating mail", ctx do
+    %{w: w, path: path} = ctx
+
+    dish = %Dish{
+      id: "d",
+      unique_key: "d",
+      kitchen: "main",
+      due_at: ~U[2030-01-01 00:00:00.000000Z]
+    }
+
+    actor = {:actor, :kitchen, "main"}
+    payload = %{"of" => Dish.__schema__(:source), "id" => "d"}
+
+    {:ok, _} =
+      EntiaDB.write(w.db, [
+        {:patch, EntiaDB.object(:ew_world, w.id), %{}, remove: [:deadline_index]},
+        EntiaDB.Ecto.put_op(dish),
+        {:send, actor, :deadline, payload, at: DateTime.to_unix(dish.due_at, :millisecond)}
+      ])
+
+    :ok = EntiaWorld.close(w)
+    w = open(path)
+    assert {:ok, %{queued_messages: 1}} = EntiaDB.metrics(w.db)
+    assert :ok = World.remove_actor(w, {:kitchen, "main"})
+    assert EntiaDB.Ecto.get(w.db, Dish, "d").status == "failed"
+    assert {:ok, %{queued_messages: 0}} = EntiaDB.metrics(w.db)
   end
 
   test "a dish for somebody who left is thrown away", %{w: w, ada: ada} do

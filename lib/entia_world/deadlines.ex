@@ -11,6 +11,8 @@ defmodule EntiaWorld.Deadlines do
   When the work is refused its effects are undone and the record says why. The
   application decides whether to try again and when. There is nothing to sweep:
   a deadline is pending with its message in the queue, or it is over.
+  Removing a native actor cancels its pending deadlines in that commit.
+  They remain visible as failed with `:destination_removed` and no further attempt.
 
   The schema needs `:id`, a unique `:unique_key`, `:due_at`, `:retry_at`,
   `:status` ("pending", "completed" or "failed"), `:attempts` and `:last_error`.
@@ -36,15 +38,28 @@ defmodule EntiaWorld.Deadlines do
   `settles` is all the actor needs. One that has to prepare something first can
   declare `trait(:atomic_mail)` and call `deliver/4` from its own
   `handle_message("deadline", %{"id" => id}, ctx)`.
+  For worlds saved before the pending index, see `reindex/2`.
 
   `resolve/2`, or `resolve/3` with the world, runs in the process of the actor. It can change records and act on
   other actors, not on the one that is running it.
   """
   alias EntiaDB.Ecto, as: Objects
   alias EntiaDB.Transaction
-  alias EntiaWorld.{Actor, World}
+  alias EntiaWorld.{Actor, Store, World}
+  alias EntiaWorld.Deadlines.Pending
   require Logger
   @compile {:no_warn_undefined, EntiaDB.Ecto}
+
+  if Code.ensure_loaded?(Ecto.Schema) do
+    defmodule Pending do
+      @moduledoc false
+      use Ecto.Schema
+      @primary_key {:id, :string, autogenerate: false}
+      schema "ew_pending_deadlines" do
+        field(:actor, :string)
+      end
+    end
+  end
 
   @type deadline :: struct()
 
@@ -115,7 +130,7 @@ defmodule EntiaWorld.Deadlines do
   end
 
   defp due(world, schema, id, at) do
-    case load(world, schema, id) do
+    case load(world.db, schema, id) do
       %{status: "pending"} = deadline ->
         if DateTime.after?(effective(deadline), at),
           do: {:early, deadline},
@@ -128,8 +143,15 @@ defmodule EntiaWorld.Deadlines do
 
   @doc "Try a failed deadline again from an instant, with its attempts forgotten."
   @spec revive(deadline(), DateTime.t()) :: deadline()
-  def revive(%{status: "failed"} = deadline, at),
-    do: arm(update(deadline, status: "pending", attempts: 0, retry_at: at))
+  def revive(%schema{status: "failed", id: id}, at) do
+    case load(Transaction.database(), schema, id) do
+      %{status: "failed"} = current ->
+        arm(update(current, status: "pending", attempts: 0, retry_at: at, last_error: nil))
+
+      _ ->
+        Transaction.rollback(:deadline_not_failed)
+    end
+  end
 
   def revive(_, _), do: Transaction.rollback(:deadline_not_failed)
 
@@ -143,6 +165,7 @@ defmodule EntiaWorld.Deadlines do
     case Transaction.savepoint(fn -> attempt(world, deadline, at) end) do
       {:ok, _} ->
         attempts = deadline.attempts + 1
+        forget(schema, deadline.id)
         update(deadline, status: "completed", attempts: attempts, retry_at: nil, last_error: nil)
 
       {:error, reason} ->
@@ -172,6 +195,8 @@ defmodule EntiaWorld.Deadlines do
 
     case schema.retry(reason, attempts) do
       :give_up ->
+        forget(schema, deadline.id)
+
         deadline
         |> update(status: "failed", attempts: attempts, last_error: error)
         |> schema.failed(reason, at)
@@ -184,7 +209,8 @@ defmodule EntiaWorld.Deadlines do
 
   # The first millisecond at or after the instant.
   defp arm(%schema{} = deadline) do
-    {type, id} = schema.address(deadline)
+    {type, id} = address = schema.address(deadline)
+    track(schema, deadline.id, address)
     at = Integer.floor_div(DateTime.to_unix(effective(deadline), :microsecond) + 999, 1000)
 
     :ok =
@@ -196,8 +222,94 @@ defmodule EntiaWorld.Deadlines do
     deadline
   end
 
-  defp load(world, schema, id) do
-    case Objects.read(world.db, schema, [id]) do
+  # A deadline can use any application schema, including one handled by
+  # handle_message/3. Keep a reverse index only for outstanding work.
+  @doc false
+  def prepare(db, actors, row) do
+    if Code.ensure_loaded?(Pending) do
+      with :ok <- Objects.prepare(db, Pending, indexes: [:actor]) do
+        upgrade(db, actors, row)
+      end
+    else
+      :ok
+    end
+  end
+
+  defp upgrade(_, _, nil), do: :ok
+  defp upgrade(_, _, {_, _, %{"deadline_index" => true}}), do: :ok
+
+  defp upgrade(db, actors, _) do
+    schemas = for {_, actor} <- actors, {_, schema} <- actor.settles, uniq: true, do: schema
+    reindex(db, schemas)
+  end
+
+  @doc """
+  Index pending deadlines saved before the index existed, without sending
+  another message. Opening a world does this once for schemas declared with
+  `settles`. For custom message handlers, run `reindex(world.db, [Game.Timer])`
+  once on upgrade. Work for an already removed native actor is closed as failed.
+  """
+  @spec reindex(EntiaDB.db(), [module()]) :: :ok | {:error, term()}
+  def reindex(db, schemas) do
+    with {:ok, :ok} <- Transaction.run(db, fn -> Enum.each(schemas, &index_schema(db, &1)) end),
+         do: :ok
+  end
+
+  defp index_schema(db, schema) do
+    with {:ok, rows} <- Objects.records(db, schema),
+         pending = for({%{status: "pending"} = d, _} <- rows, do: {d, schema.address(d)}),
+         keys = Enum.map(pending, fn {_, address} -> Store.tombstone(address) end),
+         {:ok, removed, _} <- EntiaDB.fetch(db, keys) do
+      Enum.zip_with(pending, removed, fn
+        {deadline, address}, nil ->
+          Transaction.stage({:expect, Store.tombstone(address), nil})
+          track(schema, deadline.id, address)
+
+        {deadline, _}, _ ->
+          cancel(deadline)
+      end)
+    else
+      {:error, reason} -> Transaction.rollback(reason)
+    end
+  end
+
+  defp key(term), do: term |> :erlang.term_to_binary() |> Base.url_encode64(padding: false)
+
+  defp track(schema, id, address) do
+    ref = key({schema, id})
+    Transaction.store({Pending, ref}, struct!(Pending, id: ref, actor: key(address)))
+  end
+
+  defp forget(schema, id), do: Transaction.store({Pending, key({schema, id})}, :deleted)
+
+  @doc false
+  def cancel_for(world, address) do
+    if Code.ensure_loaded?(Pending) do
+      case Objects.indexed(world.db, Pending, actor: key(address)) do
+        {:ok, rows} -> Enum.each(rows, &cancel_link(world, address, &1))
+        {:error, reason} -> Transaction.rollback(reason)
+      end
+    end
+  end
+
+  defp cancel_link(world, address, {%{id: ref}, _}) do
+    {schema, id} = ref |> Base.url_decode64!(padding: false) |> :erlang.binary_to_term([:safe])
+
+    with %{status: "pending"} = deadline <- load(world.db, schema, id),
+         ^address <- schema.address(deadline) do
+      cancel(deadline)
+    else
+      _ -> forget(schema, id)
+    end
+  end
+
+  defp cancel(%schema{} = deadline) do
+    forget(schema, deadline.id)
+    update(deadline, status: "failed", retry_at: nil, last_error: ":destination_removed")
+  end
+
+  defp load(db, schema, id) do
+    case Objects.read(db, schema, [id]) do
       {:ok, [{row, _}]} -> row
       {:ok, _} -> nil
       {:error, reason} -> Transaction.rollback(reason)

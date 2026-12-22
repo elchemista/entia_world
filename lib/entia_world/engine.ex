@@ -55,15 +55,9 @@ defmodule EntiaWorld.Engine do
           {:error, %EntiaDB.Error{code: :revision_conflict}} when retries > 0 ->
             retry(actor, request, authority, message, local, retries)
 
-          {:error, %EntiaDB.Error{code: :not_found}} when not is_nil(message) ->
-            reject(message, :destination_removed)
-
           error ->
             error
         end
-
-      {:error, reason} when not is_nil(message) ->
-        reject(message, reason)
 
       error ->
         error
@@ -74,10 +68,6 @@ defmodule EntiaWorld.Engine do
     with {:ok, current} <- Actor.reload(actor) do
       run(current, request, authority, message, local, retries - 1)
     end
-  end
-
-  defp reject(message, reason) do
-    with {:ok, _} <- Store.reject(message, reason), do: {:rejected, reason}
   end
 
   def response({:ok, %{reply: :ok}}), do: :ok

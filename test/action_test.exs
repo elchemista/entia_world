@@ -78,6 +78,55 @@ defmodule EntiaWorld.ActionTest do
     assert :ok = Ship.dock(ship, port: 8)
   end
 
+  @tag :capture_log
+  test "a synchronous refusal rolls back the delivery and lets the next message through", ctx do
+    %{w: w, ship: ship} = ctx
+    {:ok, port} = World.get(w, {:port, 7})
+    :ok = Port.close(port)
+    {:ok, pid} = Actor.activate(ship)
+    assert {:ok, _} = Actor.send(ship, :dock, port: 7)
+    eventually(fn -> match?({:ok, [_], _}, EntiaDB.scan(w.db, :ew_failure)) end)
+    assert {:ok, [{_, _, %{"reason" => ":port_closed"}}], _} = EntiaDB.scan(w.db, :ew_failure)
+    assert state(w, {:ship, "argo"}).port == nil
+    assert {:ok, _} = Actor.send(ship, :dock, port: 8)
+    eventually(fn -> state(w, {:ship, "argo"}).port == 8 end)
+    assert {:ok, %{queued_messages: 0}} = EntiaDB.metrics(w.db)
+    assert Actor.whereis(ship) == pid
+  end
+
+  test "a record listener can disappear before enqueue or before delivery", %{w: w, ship: ship} do
+    :ok = EntiaDB.off_ready(w.db, :trader)
+    assert :ok = Ship.welcome(ship, trader: "ada")
+    assert {:ok, %{queued_messages: 0}} = EntiaDB.metrics(w.db)
+
+    ada = %CitizenRecord{id: "ada"}
+    {:ok, _} = EntiaDB.write(w.db, [Records.put_op(ada)])
+    assert :ok = Ship.welcome(ship, trader: "ada")
+    assert {:ok, %{queued_messages: 1}} = EntiaDB.metrics(w.db)
+    {:ok, _} = EntiaDB.write(w.db, [Records.delete_op({CitizenRecord, "ada"})])
+    {:ok, _} = EntiaWorld.Runtime.listen(w, :trader)
+
+    eventually(fn -> match?({:ok, %{queued_messages: 0}}, EntiaDB.metrics(w.db)) end)
+    assert {:ok, [], _} = EntiaDB.scan(w.db, :ew_failure)
+    assert Records.get(w.db, CitizenRecord, "ada") == nil
+  end
+
+  test "a deleted resident record also drains stale listener mail on restart", ctx do
+    %{w: w, ship: ship, tmp_dir: dir} = ctx
+    :ok = EntiaDB.off_ready(w.db, :pilot)
+    {:ok, _} = pilots(w, ada: nil)
+    assert :ok = Ship.welcome(ship, pilot: "ada")
+    assert {:ok, %{queued_messages: 1}} = EntiaDB.metrics(w.db)
+    {:ok, _} = EntiaDB.write(w.db, [Records.delete_op({Pilot, "ada"})])
+    :ok = EntiaWorld.close(w)
+
+    {:ok, w} = EntiaWorld.create(HarbourWorld, path: Path.join(dir, "harbour.redb"))
+    on_exit(fn -> if Process.alive?(w.owner), do: EntiaWorld.close(w) end)
+    eventually(fn -> match?({:ok, %{queued_messages: 0}}, EntiaDB.metrics(w.db)) end)
+    assert {:ok, [], _} = EntiaDB.scan(w.db, :ew_failure)
+    assert Records.get(w.db, Pilot, "ada") == nil
+  end
+
   test "actors that answer each other in one commit are stopped", %{w: w, ship: ship} do
     # The ship is busy with this very call.
     assert {:error, :recursive_actor_command} = Ship.ping(ship)
@@ -163,5 +212,12 @@ defmodule EntiaWorld.ActionTest do
 
     assert_raise ArgumentError, ~r/resolve/, fn -> fort.(:fort, ok <> "settles String") end
     assert_raise ArgumentError, ~r/write action/, fn -> fort.(:fort, "action run, do: 1") end
+
+    assert_raise ArgumentError, ~r/conflicting params for action run/, fn ->
+      fort.(:fort, """
+      action run(%{x: 0}, ctx), params: [x: :integer], do: ctx
+      action run(_, ctx), params: [x: :string], do: ctx
+      """)
+    end
   end
 end

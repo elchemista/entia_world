@@ -63,6 +63,22 @@ defmodule EntiaWorld.TrackedTest do
     assert computed() == [:gold, :power, :ships]
   end
 
+  test "a cached child passes its remaining lifetime to every parent" do
+    parts = Tracked.new()
+    Tracked.run(parts, fn _ -> 10_000 end, fn -> part(:ships, [:ship]) end)
+    expiry = :ets.lookup_element(parts.table, :ships, 2)
+
+    Tracked.run(parts, fn _ -> 60_000 end, fn ->
+      Tracked.keep(:fleet, fn ->
+        Tracked.keep(:power, fn -> part(:ships, [:ship]) end)
+      end)
+    end)
+
+    assert computed() == [:ships]
+    assert :ets.lookup_element(parts.table, :power, 2) == expiry
+    assert :ets.lookup_element(parts.table, :fleet, 2) == expiry
+  end
+
   test "a part that lags on purpose reports only the types it names" do
     parts = Tracked.new()
 

@@ -9,7 +9,7 @@ defmodule EntiaWorld.Tracked do
   the same code again: only the parts that read those types are computed.
 
       parts = Tracked.new()
-      Tracked.run(parts, &(&1 in subscribed), fn ->
+      Tracked.run(parts, fn type -> if type in subscribed, do: 60_000, else: 0 end, fn ->
         %{ships: Tracked.keep(:ships, fn -> ships(id) end),
           load: Tracked.keep(:load, fn -> id |> ships() |> total() end)}
       end)
@@ -40,7 +40,7 @@ defmodule EntiaWorld.Tracked do
     :ok
   end
 
-  @doc "Run a computation whose parts are kept. A kept value expires with its shortest-lived type."
+  @doc "A part expires with its shortest-lived type or the earliest expiry of a part it used."
   @spec run(t(), lifetime(), (-> value)) :: value when value: var
   def run(%{table: table}, lifetime, fun) do
     outer = Process.put(@running, {table, lifetime})
@@ -67,12 +67,15 @@ defmodule EntiaWorld.Tracked do
     case :ets.lookup(table, key) do
       [{_, until, reads, value}] when until > now ->
         replay(reads)
+        expires_by(until)
         value
 
       _ ->
-        {value, reads} = capture(fun)
+        {value, reads, inherited} = capture_reads(fun)
         kept = reads |> Enum.map(lifetime) |> Enum.min(fn -> :infinity end)
-        store(table, {key, until(now, kept), reads, value})
+        expires = min(until(now, kept), inherited)
+        expires_by(expires)
+        store(table, {key, expires, reads, value})
         value
     end
   end
@@ -109,23 +112,40 @@ defmodule EntiaWorld.Tracked do
   @doc "Report that the caller reads records of a type."
   @spec read(term()) :: :ok
   def read(type) do
-    with %{} = reads <- Process.get(@reads), do: Process.put(@reads, Map.put(reads, type, true))
+    with {reads, until} <- Process.get(@reads),
+         do: Process.put(@reads, {Map.put(reads, type, true), until})
+
+    :ok
+  end
+
+  defp expires_by(expiry) do
+    with {reads, until} <- Process.get(@reads),
+         do: Process.put(@reads, {reads, min(until, expiry)})
+
     :ok
   end
 
   @doc "Run a function and return its value with the types it read, for a cache shared by parts."
   @spec capture((-> value)) :: {value, [term()]} when value: var
   def capture(fun) do
-    outer = Process.put(@reads, %{})
+    {value, reads, _} = capture_reads(fun)
+    {value, reads}
+  end
+
+  defp capture_reads(fun) do
+    outer = Process.put(@reads, {%{}, :infinity})
 
     try do
       value = fun.()
-      {value, Map.keys(Process.get(@reads))}
+      {reads, until} = Process.get(@reads)
+      {value, Map.keys(reads), until}
     after
-      inner = Process.get(@reads)
-      restore(@reads, outer && Map.merge(outer, inner))
+      restore(@reads, merge_reads(outer, Process.get(@reads)))
     end
   end
+
+  defp merge_reads(nil, _), do: nil
+  defp merge_reads({outer, a}, {inner, b}), do: {Map.merge(outer, inner), min(a, b)}
 
   @doc """
   Run a function and report only these types, whatever it reads. For a value

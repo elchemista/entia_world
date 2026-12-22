@@ -47,16 +47,20 @@ defmodule EntiaWorld.Instance do
     world = %{world | supervisor: sup, owner: self()}
 
     for {type, module} <- World.definition(world).actors do
-      start_type(world, type, module.__actor__().mode)
+      if module.__actor__().mode == :resident, do: start_residents(world, type, module)
+      if listen?(module), do: {:ok, _} = Runtime.listen(world, type)
     end
 
     {:ok, world}
   end
 
-  defp start_type(_, _, :passive), do: :ok
+  # A resident whose record vanished before restart is missing from the
+  # initial scan. Its mailbox can still have an earlier event to acknowledge.
+  defp listen?(module),
+    do: module.__actor__().mode == :on_demand or Runtime.record_listener?(module)
 
-  defp start_type(world, type, :resident) do
-    case EntiaWorld.Record.binding_for(World.definition!(world, type).module) do
+  defp start_residents(world, type, module) do
+    case EntiaWorld.Record.binding_for(module) do
       nil ->
         {:ok, objects} = DB.members(world.db, DB.World.of_type(world.selector, type))
         for {:object, _, id} <- objects, do: {:ok, _} = Runtime.activate(world, {type, id})
@@ -65,10 +69,6 @@ defmodule EntiaWorld.Instance do
         {:ok, actors} = EntiaWorld.Record.find(world, type, binding, binding[:where] || [], :all)
         for actor <- actors, do: {:ok, _} = Runtime.activate(world, {type, actor.id})
     end
-  end
-
-  defp start_type(world, type, :on_demand) do
-    {:ok, _} = Runtime.listen(world, type)
   end
 
   @impl true
@@ -91,7 +91,7 @@ defmodule EntiaWorld.Instance do
 
   @impl true
   def terminate(_, world) do
-    for {type, module} <- World.definition(world).actors, module.__actor__().mode == :on_demand do
+    for {type, module} <- World.definition(world).actors, listen?(module) do
       DB.off_ready(world.db, type)
     end
 

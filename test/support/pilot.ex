@@ -13,10 +13,11 @@ defmodule Playground.Pilot do
     world: {__MODULE__, :world},
     record: [schema: __MODULE__]
 
-  runtime :on_demand, idle_timeout: 60
+  runtime :resident, idle_timeout: 60
   field :rival, :string
   field :duels, :integer, default: 0
   on :challenged, run: :answer, at: :pilot, now: true
+  on :welcomed, run: :duel, at: :pilot
 
   # A game keeps its open world somewhere. A test keeps its own.
   @doc false

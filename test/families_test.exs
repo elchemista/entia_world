@@ -103,6 +103,26 @@ defmodule EntiaWorld.FamiliesTest do
     assert Families.tagged(c.view, "moon") == []
   end
 
+  test "changing group cuts the branch even when its relatives are reloaded", c do
+    built(c)
+    assert change(c, [{2, parent: 1, kind: "planet", sky: "b"}]) == [1, 3]
+    assert Families.root(c.view, 2) == nil
+    assert Families.bodies(c.view, [2]) == %{}
+    assert Families.members(c.view, 1) == [1]
+    assert Families.members(c.view, 3) == [3]
+    change(c, [{2, parent: 1, kind: "planet"}])
+    assert Families.members(c.view, 3) == [1, 2, 3]
+  end
+
+  test "removing a sleeping star rebuilds the frame", c do
+    built(c)
+    refute Families.awake?(c.view, 1)
+    {:ok, _} = DB.write(c.db, [{:delete, DB.object(:body, 1)}])
+    :ok = Families.sync(c.name)
+    assert Families.root(c.view, 1) == nil
+    assert Families.get(c.view, :stars) == 1
+  end
+
   test "a frame change places every family again", c do
     built(c)
     {:ok, _} = DB.write(c.db, [{:put, DB.object(:chart, 1), %{"sky" => "a", "scale" => 3}}])

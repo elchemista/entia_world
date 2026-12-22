@@ -9,6 +9,7 @@ defmodule EntiaWorld.Definition do
       import EntiaWorld.Definition, only: :macros
       import EntiaWorld.Transition
       import EntiaWorld.Action, only: [action: 2, action: 3, on: 2]
+      @action_options %{}
 
       for name <- [
             :fields,
@@ -118,6 +119,11 @@ defmodule EntiaWorld.Definition do
     end
 
     {name, {type, opts}}
+  end
+
+  defp command_spec!(mod, {name, :action, handler}) do
+    opts = Map.fetch!(Module.get_attribute(mod, :action_options), name)
+    command_spec!(mod, {name, Keyword.put(opts, :with, handler)})
   end
 
   defp command_spec!(mod, {name, opts}) do

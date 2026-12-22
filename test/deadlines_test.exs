@@ -91,6 +91,37 @@ defmodule EntiaWorld.DeadlinesTest do
              end)
 
     assert timer(w) == nil
+    assert {:ok, [], _} = EntiaDB.scan(w.db, :ew_pending_deadlines)
+  end
+
+  test "removal after a restart cancels only the actor's outstanding work", %{w: w, path: path} do
+    {:ok, _} = World.create_actor(w, Playground.Fort, id: "south")
+    {:ok, [_]} = put(w, due_at: @due)
+    {:ok, [_]} = put(w, id: "s", unique_key: "s", fort: "south", due_at: @due)
+    {:ok, [_]} = put(w, id: "done", unique_key: "done", due_at: @due)
+    assert {:ok, :ok} = Deadlines.run(w, Timer, "done", @due)
+    :ok = EntiaWorld.close(w)
+    w = open(path)
+
+    assert {:ok, [_, _], _} = EntiaDB.scan(w.db, :ew_pending_deadlines)
+    assert :ok = World.remove_actor(w, {:fort, "north"})
+    assert %{status: "failed", last_error: ":destination_removed", attempts: 0} = timer(w)
+    assert timer(w, "done").status == "completed"
+    assert timer(w, "s").status == "pending"
+    assert {:ok, :over} = Deadlines.run(w, Timer, "t", @due)
+    assert gold(w) == 1
+    assert {:ok, [_], _} = EntiaDB.scan(w.db, :ew_pending_deadlines)
+    assert {:ok, %{queued_messages: 1}} = EntiaDB.metrics(w.db)
+  end
+
+  test "reindexing a custom handler closes old work for a removed actor", %{w: w} do
+    old = %Timer{id: "t", unique_key: "t", fort: "north", due_at: @due}
+    {:ok, _} = EntiaDB.write(w.db, [Records.put_op(old)])
+    :ok = World.remove_actor(w, {:fort, "north"})
+    assert :ok = Deadlines.reindex(w.db, [Timer])
+    assert %{status: "failed", last_error: ":destination_removed"} = timer(w)
+    assert :ok = Deadlines.reindex(w.db, [Timer])
+    assert {:ok, [], _} = EntiaDB.scan(w.db, :ew_pending_deadlines)
   end
 
   test "a refusal undoes the effects, waits longer each time, then gives up", %{w: w} do
@@ -108,6 +139,7 @@ defmodule EntiaWorld.DeadlinesTest do
     assert timer(w).retry_at == DateTime.add(@due, 180)
     assert {:ok, :ok} = Deadlines.run(w, Timer, "t", DateTime.add(@due, 180))
     assert %{status: "failed", attempts: 3} = timer(w)
+    assert {:ok, [], _} = EntiaDB.scan(w.db, :ew_pending_deadlines)
     assert Records.get(w.db, CitizenRecord, "scribe").note == "t failed: :gate_closed"
     assert gold(w) == 0
     assert {:ok, :over} = Deadlines.run(w, Timer, "t", DateTime.add(@due, 999))
@@ -128,17 +160,20 @@ defmodule EntiaWorld.DeadlinesTest do
              World.transaction(w, fn -> Deadlines.revive(pending, @due) end)
 
     capture_log(fn -> Deadlines.run(w, Timer, "t", @due) end)
-    {:ok, _} = EntiaDB.write(w.db, [Records.put_op(%{timer(w) | kind: "pay"})])
+    failed = timer(w)
+    {:ok, _} = EntiaDB.write(w.db, [Records.put_op(%{failed | kind: "pay", due_at: soon(0)})])
     at = soon(30)
     :ignore = Inboxes.start_link(fn -> [{w, :fort}] end)
 
-    # Its own instant is far away: a revived deadline still respects it.
-    {:ok, _} = EntiaDB.write(w.db, [Records.put_op(%{timer(w) | due_at: soon(0)})])
-
-    assert {:ok, %{attempts: 0}} =
-             World.transaction(w, fn -> Deadlines.revive(timer(w), at) end)
+    assert {:ok, %{attempts: 0, kind: "pay", last_error: nil}} =
+             World.transaction(w, fn -> Deadlines.revive(failed, at) end)
 
     eventually(fn -> timer(w).status == "completed" end)
+
+    assert {:error, :deadline_not_failed} =
+             World.transaction(w, fn -> Deadlines.revive(failed, at) end)
+
+    assert {:ok, :over} = Deadlines.run(w, Timer, "t", @due)
     assert gold(w) == 1
   end
 

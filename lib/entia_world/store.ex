@@ -29,9 +29,10 @@ defmodule EntiaWorld.Store do
          {:ok, settings} <- settings(row, schema, id, opts),
          :ok <- check_ruleset(schema, settings.ruleset),
          {:ok, _, _} <- DB.execute(db, declarations(schema, settings.persistence)),
+         :ok <- EntiaWorld.Deadlines.prepare(db, schema.actors, row),
          {:ok, selector} <- DB.world(db, :ew_scene, id),
-         {:ok, _} <-
-           DB.write(db, [{:put, metadata, %{schema: DB.etf(schema), settings: DB.etf(settings)}}]) do
+         fields = %{schema: DB.etf(schema), settings: DB.etf(settings), deadline_index: true},
+         {:ok, _} <- DB.write(db, [{:put, metadata, fields}]) do
       {:ok,
        %World{
          db: db,
@@ -318,7 +319,8 @@ defmodule EntiaWorld.Store do
     if key == object, do: [], else: [{:expect, key, target.revision}]
   end
 
-  defp gone(actor), do: DB.object("ew_gone_#{actor.type}", actor.id)
+  defp gone(actor), do: tombstone(Actor.address(actor))
+  def tombstone({type, id}), do: DB.object("ew_gone_#{type}", id)
 
   @doc "Build an EntiaDB write for a replaceable, passive spatial projection."
   def projection(world, {type, id}, attrs) do
@@ -341,6 +343,7 @@ defmodule EntiaWorld.Store do
   end
 
   defp changes(actor, %{removal: reason} = ctx, object) when not is_nil(reason) do
+    EntiaWorld.Deadlines.cancel_for(actor.world, Actor.address(actor))
     [{:delete, object}, {:put, gone(actor), %{at: ctx.now, reason: DB.etf(reason)}}]
   end
 

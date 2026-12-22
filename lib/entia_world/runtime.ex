@@ -4,7 +4,7 @@ defmodule EntiaWorld.Runtime do
   require Logger
   alias EntiaDB, as: DB
   alias EntiaDB.Transaction
-  alias EntiaWorld.{Actor, Engine, Store, World}
+  alias EntiaWorld.{Actor, Engine, Record, Store, World}
 
   @lease_ms 120_000
   @runtime_lease {__MODULE__, :lease}
@@ -29,8 +29,13 @@ defmodule EntiaWorld.Runtime do
     DB.on_ready(world.db, type, fn {:actor, _, id} -> ensure(world, {type, id}) end)
   end
 
+  def record_listener?(module) do
+    not is_nil(Record.binding_for(module)) and
+      Enum.any?(module.__actor__().listeners, fn {_, opts} -> !opts[:now] end)
+  end
+
   def ensure(world, {type, _} = address, attrs \\ %{}) do
-    record = EntiaWorld.Record.binding_for(World.definition!(world, type).module)
+    record = Record.binding_for(World.definition!(world, type).module)
     pid = Actor.whereis(world, address)
 
     cond do
@@ -229,7 +234,11 @@ defmodule EntiaWorld.Runtime do
         active(%{state | local: activate_local(state.module, actor)})
 
       {:error, :not_found} ->
-        {:stop, :normal, state}
+        # A listener's record may disappear between enqueue and activation.
+        # Let the worker consume stale mail without running an activation callback.
+        if record_listener?(state.module),
+          do: active(Map.put(state, :missing, true)),
+          else: {:stop, :normal, state}
 
       {:error, reason} ->
         {:stop, reason, state}
@@ -262,7 +271,7 @@ defmodule EntiaWorld.Runtime do
   end
 
   def handle_call({:ew_dispatch, request}, from, state) do
-    result = guarded(state, fn -> execute(state, request, nil) end)
+    result = guarded(state, fn -> execute(state, request) end)
 
     case result do
       {:ok, %{removal: nil} = ctx} ->
@@ -298,7 +307,7 @@ defmodule EntiaWorld.Runtime do
   def handle_info(_, %{retired: true} = state), do: {:noreply, state}
 
   def handle_info({:entia_db, %DB.Message{lease: lease} = message}, %{lease: lease} = state) do
-    case guarded(state, fn -> execute(state, Store.unpack(message), message) end) do
+    case guarded(state, fn -> deliver(state, message) end) do
       {:ok, ctx} ->
         committed(%{state | failed: nil}, ctx)
 
@@ -350,7 +359,7 @@ defmodule EntiaWorld.Runtime do
   end
 
   def handle_info(info, state) do
-    case execute(state, {:info, :info, info, nil}, nil) do
+    case execute(state, {:info, :info, info, nil}) do
       {:ok, ctx} -> committed(state, ctx)
       {:error, :not_found} -> {:stop, :normal, state}
       {:error, _} -> {:noreply, state}
@@ -431,6 +440,8 @@ defmodule EntiaWorld.Runtime do
   defp idle(%{retrying: count, failed: failed} = state) when count > 0 or failed != nil,
     do: active(state)
 
+  defp idle(%{missing: true} = state), do: retire(state)
+
   defp idle(state) do
     action =
       if function_exported?(state.module, :handle_idle, 1),
@@ -451,14 +462,15 @@ defmodule EntiaWorld.Runtime do
   def terminate(_, state) do
     DB.release(state.lease)
 
-    if function_exported?(state.module, :handle_passivate, 1),
-      do: state.module.handle_passivate(state.local)
+    if not Map.has_key?(state, :missing) and
+         function_exported?(state.module, :handle_passivate, 1),
+       do: state.module.handle_passivate(state.local)
 
     :ok
   end
 
-  defp execute(state, {kind, _, _, _} = request, nil) when kind in [:command, :start] do
-    if EntiaWorld.Record.binding_for(state.module) do
+  defp execute(state, {kind, _, _, _} = request) when kind in [:command, :start] do
+    if Record.binding_for(state.module) do
       World.transaction(state.world, fn ->
         Transaction.authorize(state.lease)
         ctx = Actor.transition!(state.world, state.address, request)
@@ -469,12 +481,37 @@ defmodule EntiaWorld.Runtime do
     end
   end
 
-  defp execute(state, request, message) do
-    if message && :atomic_mail in state.module.__actor__().traits do
-      delivery(state, request, message)
-    else
-      execute_native(state, request, message)
+  defp execute(state, request), do: execute_native(state, request, nil)
+
+  defp deliver(state, message) do
+    request = Store.unpack(message)
+
+    result =
+      if atomic_mail?(state.module, request) do
+        delivery(state, request, message)
+      else
+        execute_native(state, request, message)
+      end
+
+    # A synchronous listener can refuse while staging the outbox, after
+    # prepare succeeded. Only acknowledge a refusal once the attempt rolled back.
+    case result do
+      {:error, %DB.Error{code: :not_found}} -> reject(message, :destination_removed)
+      {:error, %DB.Error{}} -> result
+      {:error, {:actor_exit, _}} -> result
+      {:error, reason} -> reject(message, reason)
+      other -> other
     end
+  end
+
+  # A record listener checks existence and acknowledges the event in one commit.
+  defp atomic_mail?(module, {:command, _, _, _}),
+    do: not is_nil(Record.binding_for(module)) or :atomic_mail in module.__actor__().traits
+
+  defp atomic_mail?(module, _), do: :atomic_mail in module.__actor__().traits
+
+  defp reject(message, reason) do
+    with {:ok, _} <- Store.reject(message, reason), do: {:rejected, reason}
   end
 
   defp execute_native(state, request, message) do
@@ -486,34 +523,33 @@ defmodule EntiaWorld.Runtime do
   # Enlist the handler before it touches any other actors. A failed
   # attempt leaves the delivery pending, including when a lease expires.
   defp delivery(state, request, message) do
-    result =
-      World.transaction(
-        state.world,
-        fn ->
-          Transaction.authorize(state.lease)
-          Transaction.stage({:ack, message})
+    World.transaction(
+      state.world,
+      fn ->
+        Transaction.authorize(state.lease)
+        Transaction.stage({:ack, message})
 
-          with {:ok, actor} <- inbox_actor(state),
-               {:prepared, {:ok, ctx}} <- {:prepared, Engine.prepare(actor, request, state.local)},
-               {:ok, saved} <- Store.stage(actor, ctx, []) do
-            saved
-          else
-            {:prepared, {:error, %DB.Error{} = error}} -> Transaction.rollback(error)
-            {:prepared, {:error, reason}} -> Transaction.rollback({:rejected, reason})
-            {:error, reason} -> Transaction.rollback(reason)
-          end
-        end,
-        retries: 0
-      )
+        with {:ok, actor} <- recipient(state, request),
+             {:ok, ctx} <- Engine.prepare(actor, request, state.local),
+             {:ok, saved} <- Store.stage(actor, ctx, []) do
+          saved
+        else
+          :gone -> %{removal: nil, local: state.local}
+          {:error, reason} -> Transaction.rollback(reason)
+        end
+      end,
+      retries: 0
+    )
+  end
 
-    case result do
-      {:error, {:rejected, reason}} ->
-        with {:ok, _} <- Store.reject(message, reason), do: {:rejected, reason}
-
-      other ->
-        other
+  defp recipient(state, {:command, _, _, _}) do
+    case World.get(state.world, state.address) do
+      {:error, :not_found} -> :gone
+      result -> result
     end
   end
+
+  defp recipient(state, _), do: inbox_actor(state)
 
   defp inbox_actor(state) do
     case World.get(state.world, state.address) do

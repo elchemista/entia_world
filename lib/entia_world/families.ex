@@ -255,7 +255,7 @@ defmodule EntiaWorld.Families do
     tag = make_ref()
 
     case DB.mark(s.sub, tag) do
-      :ok -> {:reply, :ok, s |> collect([], tag) |> apply_notices()}
+      :ok -> {:reply, :ok, s |> collect(%{}, tag) |> apply_notices()}
       {:error, _} -> {:reply, :ok, rebuild(s)}
     end
   end
@@ -274,7 +274,7 @@ defmodule EntiaWorld.Families do
   @impl true
   def handle_info({:delta, id, _, changes}, %{sub: %{id: id}} = s) do
     DB.demand(s.sub)
-    {:noreply, s |> collect(identities(changes), nil) |> apply_notices()}
+    {:noreply, s |> collect(notices(%{}, changes), nil) |> apply_notices()}
   end
 
   def handle_info({:resync_required, id}, %{sub: %{id: id}} = s), do: {:noreply, rebuild(s)}
@@ -301,7 +301,13 @@ defmodule EntiaWorld.Families do
     :ok
   end
 
-  defp identities(changes), do: for(change <- changes, do: elem(change, 1))
+  # An exit can mean a change of group. The object can still be in the
+  # database, so remember the last membership change for each identity.
+  defp notices(previous, changes) do
+    Enum.reduce(changes, previous, fn change, acc ->
+      Map.put(acc, elem(change, 1), elem(change, 0))
+    end)
+  end
 
   # A burst of commits costs one pass over the families it touched. With a tag,
   # wait for the mark that follows every earlier commit.
@@ -309,7 +315,7 @@ defmodule EntiaWorld.Families do
     receive do
       {:delta, ^id, _, changes} ->
         DB.demand(s.sub)
-        collect(s, identities(changes) ++ ids, tag)
+        collect(s, notices(ids, changes), tag)
 
       {:resync_required, ^id} ->
         {s, :lost}
@@ -322,15 +328,15 @@ defmodule EntiaWorld.Families do
   end
 
   defp apply_notices({s, :lost}), do: rebuild(s)
-  defp apply_notices({s, []}), do: s
-  defp apply_notices({s, ids}), do: update(s, Enum.uniq(ids))
+  defp apply_notices({s, changes}) when map_size(changes) == 0, do: s
+  defp apply_notices({s, changes}), do: update(s, changes)
 
   # ---- Changes ---------------------------------------------------------------
 
-  defp update(%{type: type} = s, identities) do
-    {members, objects} = Enum.split_with(identities, &match?({:object, ^type, _}, &1))
+  defp update(%{type: type} = s, changes) do
+    {members, objects} = Enum.split_with(Map.keys(changes), &match?({:object, ^type, _}, &1))
     ids = for {_, _, id} <- members, do: id
-    bodies = read(s, ids)
+    bodies = read(s, for({_, _, id} = key <- members, changes[key] != :exit, do: id))
     moved = Enum.reject(ids, &same?(s.view, &1, bodies[&1]))
     change = %{bodies: ids, moved: moved, objects: objects, frame: nil}
 
@@ -351,7 +357,12 @@ defmodule EntiaWorld.Families do
 
   defp digest(body), do: :erlang.phash2(body, 4_294_967_296)
 
-  defp frame?(s, id, body), do: s.module.frame?(get(s.view, {:body, id}), body, s.frame)
+  defp frame?(s, id, body) do
+    before = get(s.view, {:body, id})
+
+    (is_nil(before) and :ets.lookup_element(s.view.table, {:root, id}, 4, false)) or
+      s.module.frame?(before, body, s.frame)
+  end
 
   defp areas(view, id) do
     with root when root != nil <- root(view, id),
@@ -384,7 +395,6 @@ defmodule EntiaWorld.Families do
 
   defp gather(s, ids, seen, bodies, stale) do
     seen = Enum.into(ids, seen)
-    bodies = Map.merge(read(s, Enum.reject(ids, &is_map_key(bodies, &1))), bodies)
 
     roots =
       for id <- ids,
@@ -398,7 +408,7 @@ defmodule EntiaWorld.Families do
     next =
       for root <- roots, id <- members(s.view, root) || [], id not in seen, uniq: true, do: id
 
-    gather(s, next, seen, bodies, Enum.into(roots, stale))
+    gather(s, next, seen, Map.merge(bodies, read(s, next)), Enum.into(roots, stale))
   end
 
   defp waiting(s, id), do: :ets.select(s.orphans, [{{{id, :"$1"}}, [], [:"$1"]}])
@@ -459,7 +469,15 @@ defmodule EntiaWorld.Families do
 
   defp put_family(%{view: %{table: table} = view} = s, root, family, bodies) do
     keys = for {key, _} <- family.rows, do: key
-    members = for id <- family.ids, do: {{:root, id}, root, digest(bodies[id])}
+
+    members =
+      for id <- family.ids do
+        body = bodies[id]
+        # Sleeping families keep one flag for a body whose removal changes the frame.
+        affects_frame = s.frame? and s.module.frame?(body, nil, s.frame)
+        {{:root, id}, root, digest(body), affects_frame}
+      end
+
     rows = [{{:members, root}, family.ids}, {{:keys, root}, keys} | family.rows ++ members]
     :ets.insert(table, rows)
     :ets.match_delete(s.orphans, {{:_, root}})
@@ -502,7 +520,7 @@ defmodule EntiaWorld.Families do
     s = %{s | frame: frame}
     replace_frame(s.view, rows)
     stale = s.view.table |> :ets.match({{:members, :"$1"}, :_}) |> List.flatten()
-    known = s.view.table |> :ets.match({{:root, :"$1"}, :_, :_}) |> List.flatten()
+    known = s.view.table |> :ets.match({{:root, :"$1"}, :_, :_, :_}) |> List.flatten()
     :ets.delete_all_objects(s.orphans)
     areas = place(s, MapSet.new(Map.keys(bodies) ++ known), bodies, stale)
     s = publish(s, areas, Map.put(change, :frame, {previous, frame}))

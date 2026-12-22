@@ -65,20 +65,35 @@ defmodule EntiaWorld.Action do
     {name, args, guard} = parse!(head)
     params = if match?([_, _], args), do: hd(args), else: quote(do: _)
     handler = handler(name)
-    {opts, body} = if Keyword.keyword?(body), do: {opts, body}, else: {[], body}
+    {body, inline} = Keyword.split(body, [:do, :else, :rescue, :catch, :after])
 
     signature = quote do: unquote(handler)(_, unquote(params), unquote(List.last(args)))
     signature = if guard, do: {:when, [], [signature, guard]}, else: signature
 
     quote do
+      @action_options EntiaWorld.Action.options!(
+                        @action_options,
+                        unquote(name),
+                        unquote(opts) ++ unquote(inline)
+                      )
       unless Module.defines?(__MODULE__, {unquote(handler), 3}, :def) do
-        @commands {unquote(name), Keyword.put(unquote(opts), :with, unquote(handler))}
+        @commands {unquote(name), :action, unquote(handler)}
         unquote(callers(name, handler))
       end
 
       @doc false
       def unquote(signature), unquote(body)
     end
+  end
+
+  @doc false
+  def options!(actions, name, opts) do
+    Map.update(actions, name, opts, fn previous ->
+      Keyword.merge(previous, opts, fn
+        _, value, value -> value
+        key, _, _ -> raise ArgumentError, "conflicting #{key} for action #{name}"
+      end)
+    end)
   end
 
   defp callers(name, handler) do
@@ -211,17 +226,9 @@ defmodule EntiaWorld.Action do
     address = {type, Record.address(binding, key)}
     request = {:command, action, params, @trusted}
 
-    cond do
-      now? -> nested(fn -> join(world, address, request, now) end)
-      # The inbox of a record exists by itself, that of a native actor with it.
-      binding || match?({:ok, _}, World.get(world, address)) -> later(address, request)
-      true -> :gone
-    end
-  end
-
-  defp join(world, address, request, now) do
     case World.get(world, address) do
-      {:ok, _} -> Actor.transition!(world, address, request, now: now)
+      {:ok, _} when now? -> nested(fn -> Actor.transition!(world, address, request, now: now) end)
+      {:ok, _} -> later(address, request)
       {:error, :not_found} -> :gone
       {:error, reason} -> Transaction.rollback(reason)
     end
