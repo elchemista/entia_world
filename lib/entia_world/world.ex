@@ -28,7 +28,7 @@ defmodule EntiaWorld.World do
           ruleset: atom() | nil,
           catalog: :ets.tid() | nil,
           db: EntiaDB.db(),
-          selector: Grid.t(),
+          selector: Grid.t() | nil,
           supervisor: GenServer.server() | nil,
           transaction_options: keyword(),
           owner: pid() | nil,

@@ -182,6 +182,7 @@ EntiaDB stores the selected ruleset name. Reopening without the option restores 
 | Runtime | Example | What stays active |
 | --- | --- | --- |
 | `runtime :passive` | A lighthouse emitting a signal | The database record and spatial index. No dedicated PID. |
+| `runtime :resident, idle_timeout: 600_000` | A kingdom that lives without its player | One worker from start to stop. After ten minutes without work it hibernates with an empty heap. Lease renewals do not count as work. |
 | `runtime :on_demand, idle_timeout: 5_000` | A merchant trading with players | One worker while busy. It stops after five idle seconds. A command or due message wakes it again. |
 | `runtime :resident` | A faction coordinating its members | A supervised process that starts when the realm opens and hibernates between bursts of activity. |
 
