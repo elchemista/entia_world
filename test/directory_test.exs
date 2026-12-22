@@ -66,6 +66,12 @@ defmodule EntiaWorld.DirectoryTest do
     assert Pyramid.path([], 32) == []
     assert Pyramid.over({0, 0, 1.0e5, 1.0e5}, 32) == :many
     assert Pyramid.along([{{0, 0}, {1.0e6, 0}}], 32) == :many
+    # The limits are a choice of the game.
+    fine = Pyramid.path([{{0, 0}, {3_000, 0}}], 32, cells: 200)
+    assert length(fine) > 16 and Enum.all?(fine, &(elem(&1, 0) == 0))
+    assert {:ok, _} = Pyramid.along([{{0, 0}, {1.0e6, 0}}], 32, cells: 50_000)
+    assert Pyramid.over({0, 0, 100, 100}, 32, cells: 4) == :many
+    assert length(Pyramid.area({0, 0, 100, 100}, 32, cells: 2)) <= 2
     # A diagonal does not list the square around it.
     assert length(Pyramid.path([{{0, 0}, {150, 150}}], 32)) < 25
   end

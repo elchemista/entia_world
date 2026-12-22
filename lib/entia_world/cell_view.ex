@@ -5,7 +5,7 @@ defmodule EntiaWorld.CellView do
   A process computes the picture once per change. Readers take the snapshot
   or the changes after their own version from ETS. Bursts coalesce: a busy
   cell publishes at most ten times a second. The process stops when nobody
-  has read the cell for a minute.
+  has read the cell for a minute, or for `idle_ms/0` if the module defines it.
 
   A cursor is `{epoch, version}`. The epoch identifies one run of the process
   and the version follows the revision of the database. `changes/5` returns
@@ -34,6 +34,8 @@ defmodule EntiaWorld.CellView do
   @callback publish(scope(), key(), tuple()) :: term()
   @doc "The DynamicSupervisor that owns the cells of a scope."
   @callback supervisor(scope()) :: GenServer.server()
+  @callback idle_ms() :: pos_integer()
+  @optional_callbacks idle_ms: 0
 
   @idle 60_000
   @quiet_ms 20
@@ -60,6 +62,9 @@ defmodule EntiaWorld.CellView do
       end
     end
   end
+
+  defp idle(module),
+    do: if(function_exported?(module, :idle_ms, 0), do: module.idle_ms(), else: @idle)
 
   @doc "Cells with a running process."
   @spec open(module(), scope()) :: [key()]
@@ -138,7 +143,7 @@ defmodule EntiaWorld.CellView do
         %{table: table, seen: seen}
       end)
 
-    Process.send_after(self(), :idle, @idle)
+    Process.send_after(self(), :idle, idle(module))
     epoch = Base.url_encode64(:crypto.strong_rand_bytes(12))
 
     {:ok,
@@ -189,7 +194,7 @@ defmodule EntiaWorld.CellView do
   end
 
   def handle_info(:idle, s) do
-    case @idle - (now() - :atomics.get(s.seen, 1)) do
+    case idle(s.module) - (now() - :atomics.get(s.seen, 1)) do
       left when left <= 0 -> {:stop, :normal, s}
       left -> {:noreply, tap(s, fn _ -> Process.send_after(self(), :idle, left) end)}
     end

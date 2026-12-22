@@ -60,7 +60,8 @@ dsl = [
   reacts_to: 1,
   action: 2,
   action: 3,
-  on: 2
+  on: 2,
+  settles: 1
 ]
 
 [

@@ -82,6 +82,9 @@ defmodule EntiaWorld.Transition do
     push(ctx, {:event, {ctx.type, ctx.id}, name, Map.new(payload), opts})
   end
 
+  @doc "Store a deadline of `EntiaWorld.Deadlines` with this change. Its key keeps it unique."
+  def set_deadline(ctx, %_{} = record), do: push(ctx, {:deadline, record})
+
   def phase(%{mission: %{} = mission} = ctx, name, opts \\ []) do
     data = Keyword.get(opts, :data, mission.data)
 

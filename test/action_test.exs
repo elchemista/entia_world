@@ -48,7 +48,7 @@ defmodule EntiaWorld.ActionTest do
   test "actions compose into one transition that fails as a whole", %{w: w, ship: ship} do
     assert {:error, :no_fuel} = Ship.sail(ship, port: 7, fuel: 99)
     assert %{fuel: 10} = before = state(w, {:ship, "argo"})
-    refute is_map_key(before, :port)
+    assert before.port == nil
     assert :ok = Ship.sail(ship, port: 7, fuel: 3)
     assert %{fuel: 7, port: 7} = state(w, {:ship, "argo"})
   end
@@ -73,7 +73,7 @@ defmodule EntiaWorld.ActionTest do
     {:ok, port} = World.get(w, {:port, 7})
     :ok = Port.close(port)
     assert {:error, :port_closed} = Ship.dock(ship, port: 7)
-    refute is_map_key(state(w, {:ship, "argo"}), :port)
+    assert state(w, {:ship, "argo"}).port == nil
     # Nobody stands at a port that does not exist, so nobody refuses.
     assert :ok = Ship.dock(ship, port: 8)
   end
@@ -161,6 +161,7 @@ defmodule EntiaWorld.ActionTest do
       fort.(:fort, ok <> "on :war, run: :run, at: :f, from: :orc")
     end
 
+    assert_raise ArgumentError, ~r/resolve/, fn -> fort.(:fort, ok <> "settles String") end
     assert_raise ArgumentError, ~r/write action/, fn -> fort.(:fort, "action run, do: 1") end
   end
 end

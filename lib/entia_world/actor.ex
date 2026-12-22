@@ -72,6 +72,7 @@ defmodule EntiaWorld.Actor do
           ability: 2,
           runtime: 1,
           runtime: 2,
+          settles: 1,
           belongs_to: 1,
           has_many: 1
         ]
@@ -96,7 +97,7 @@ defmodule EntiaWorld.Actor do
       @actor_type Keyword.fetch!(unquote(opts), :type)
       @actor_version Keyword.get(unquote(opts), :version, 1)
       @runtime {:on_demand, 30_000}
-      for key <- [:abilities, :relations] do
+      for key <- [:abilities, :relations, :settled] do
         Module.register_attribute(__MODULE__, key, accumulate: true)
       end
 
@@ -109,6 +110,14 @@ defmodule EntiaWorld.Actor do
   defmacro runtime(mode, opts \\ []) do
     quote do
       @runtime {unquote(mode), Keyword.get(unquote(opts), :idle_timeout, 30_000)}
+    end
+  end
+
+  @doc "Run the deadlines of a schema whose `address/1` names this actor. See `EntiaWorld.Deadlines`."
+  defmacro settles(schema) do
+    quote do
+      @settled unquote(schema)
+      @traits :atomic_mail
     end
   end
 

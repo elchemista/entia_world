@@ -11,7 +11,7 @@ defmodule EntiaWorld.Holdings do
   value depends on: it is computed once and again only after a record of that
   schema changes. Nothing is recomputed per read.
 
-      holdings = Holdings.open(db, {:empire, id}, [Fleet, {Trip, &(&1.status == "active")}])
+      holdings = Holdings.open(db, {:player, id}, [House, {Loan, &(&1.status == "open")}])
       {:ok, rows, revision} = EntiaDB.snapshot(db, selector, delivery: :reference)
       :ok = Holdings.load(holdings, rows, revision)
       {:ok, sub} = EntiaDB.subscribe(db, selector, since: revision, delivery: :reference)
@@ -21,8 +21,8 @@ defmodule EntiaWorld.Holdings do
   alias EntiaDB.Ecto, as: Objects
   @compile {:no_warn_undefined, EntiaDB.Ecto}
 
-  @enforce_keys [:table, :derived, :types, :touched]
-  defstruct [:table, :derived, :types, :touched]
+  @enforce_keys [:table, :derived, :types, :touched, :limit]
+  defstruct [:table, :derived, :types, :touched, :limit]
 
   # Keys can carry unbounded context, such as a set of active items.
   @max_derived 1_024
@@ -32,13 +32,17 @@ defmodule EntiaWorld.Holdings do
           table: :ets.tid(),
           derived: :ets.tid(),
           types: %{String.t() => {module(), keep()}},
-          touched: :atomics.atomics_ref()
+          touched: :atomics.atomics_ref(),
+          limit: pos_integer()
         }
   @type change :: {module(), EntiaDB.key()}
 
-  @doc "Create empty holdings owned and registered by the calling process."
-  @spec open(EntiaDB.db(), term(), [module() | {module(), keep()}]) :: t()
-  def open(db, name, schemas) do
+  @doc """
+  Create empty holdings owned and registered by the calling process. At most
+  `:max_derived` computed values are kept, 1,024 by default.
+  """
+  @spec open(EntiaDB.db(), term(), [module() | {module(), keep()}], keyword()) :: t()
+  def open(db, name, schemas, opts \\ []) do
     types =
       Map.new(schemas, fn
         {schema, keep} -> {Objects.type(schema), {schema, keep}}
@@ -47,6 +51,7 @@ defmodule EntiaWorld.Holdings do
 
     holdings = %__MODULE__{
       types: types,
+      limit: Keyword.get(opts, :max_derived, @max_derived),
       touched: :atomics.new(1, []),
       # Ordered, so the records of one schema are read by prefix.
       table:
@@ -191,7 +196,7 @@ defmodule EntiaWorld.Holdings do
 
   @doc "A value that depends on the records of `schema`, computed once per change of them."
   @spec derive(t(), module(), term(), (-> value)) :: value when value: var
-  def derive(%{table: table, derived: derived}, schema, key, fun) do
+  def derive(%{table: table, derived: derived, limit: limit}, schema, key, fun) do
     key = {schema, :ets.lookup_element(table, {:generation, schema}, 2, 0), key}
 
     case :ets.lookup(derived, key) do
@@ -200,7 +205,7 @@ defmodule EntiaWorld.Holdings do
 
       [] ->
         value = fun.()
-        if :ets.info(derived, :size) >= @max_derived, do: :ets.delete_all_objects(derived)
+        if :ets.info(derived, :size) >= limit, do: :ets.delete_all_objects(derived)
         :ets.insert(derived, {key, value})
         value
     end

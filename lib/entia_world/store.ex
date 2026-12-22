@@ -191,6 +191,7 @@ defmodule EntiaWorld.Store do
       end
 
     state = if version < spec.version, do: spec.module.migrate(version, state), else: state
+    state = Map.merge(Map.new(spec.fields, fn {key, _} -> {key, nil} end), state)
 
     with :ok <- EntiaWorld.Definition.validate(spec.fields, state) do
       {:ok,
@@ -252,8 +253,7 @@ defmodule EntiaWorld.Store do
     with {:ok, next} <- persist(actor, ctx, opts) do
       for check <- target_check(ctx.target, identity(actor)), do: Transaction.stage(check)
 
-      for op <- Enum.reverse(next.outbox),
-          do: Transaction.stage(operation(op, Actor.address(actor)))
+      Enum.each(Enum.reverse(next.outbox), &post(&1, actor))
 
       for op <- history(actor, ctx), do: Transaction.stage(op)
 
@@ -265,6 +265,9 @@ defmodule EntiaWorld.Store do
       {:ok, next}
     end
   end
+
+  defp post({:deadline, record}, actor), do: EntiaWorld.Deadlines.put(actor.world, [record])
+  defp post(op, actor), do: Transaction.stage(operation(op, Actor.address(actor)))
 
   defp notify_later(actor, ctx),
     do: Transaction.after_commit(&EntiaWorld.Subscriber.notify(actor, ctx, &1))
@@ -332,7 +335,8 @@ defmodule EntiaWorld.Store do
   end
 
   defp snapshot(state, world_id, version) do
-    fields = Map.new(state, fn {name, value} -> {name, encode(value)} end)
+    # Empty fields take no room.
+    fields = for {name, value} <- state, not is_nil(value), into: %{}, do: {name, encode(value)}
     Map.merge(fields, %{world_id: world_id, ew_version: version})
   end
 
@@ -378,6 +382,11 @@ defmodule EntiaWorld.Store do
 
   defp delivery_error(_, {:emit, name, _}) do
     if String.starts_with?(to_string(name), "ew_"), do: {:error, :reserved_event}
+  end
+
+  defp delivery_error(world, {:deadline, %schema{} = record}) do
+    {type, id} = schema.address(record)
+    delivery_error(world, {:message, {type, id}, :deadline, %{}, []})
   end
 
   defp delivery_error(world, {_, {type, _}, _, _, _}) do
