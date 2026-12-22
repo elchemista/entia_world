@@ -271,7 +271,7 @@ end
 Realm.Ship.dock(ship, %{port: 7}, as: player)
 ```
 
-The ship does not know the port. The welcome is a durable message, done once in the process of the port. Add `now: true` to `on` when both must change in one commit: a refusal of the port then refuses the docking. `Realm.Ship.dock!(record, params)` is for server code that is already in a transaction and has checked who asks.
+The ship does not know the port. The welcome is a durable message, done once in the process of the port. Add `now: true` to `on` when both must change in one commit: a refusal of the port then refuses the docking. `Realm.Ship.dock!(record, params)` is for server code that has checked who asks. It joins the transaction it is called in.
 
 See [the module](../lib/entia_world/action.ex) and [its tests](../test/action_test.exs).
 

@@ -20,7 +20,7 @@ defmodule EntiaWorld.Action do
   | Call | Use |
   | --- | --- |
   | `Ship.dock(actor, params, as: who)` | An intent. `authorize/3` decides. Also takes a record. |
-  | `Ship.dock!(record, params)` | Trusted code in a transaction that has already checked who asks. Returns the changed record. |
+  | `Ship.dock!(record, params)` | Trusted code that has already checked who asks. Joins its transaction. Returns the changed record. |
   | `Ship.dock(ctx, params)` | A step inside another action of the same actor. |
 
   ## One event starts the next action
@@ -92,7 +92,7 @@ defmodule EntiaWorld.Action do
       def unquote(name)(subject, params, opts),
         do: EntiaWorld.Action.run(subject, unquote(name), params, opts)
 
-      @doc "Run `#{unquote(name)}` in the current transaction, already authorized. Returns the record."
+      @doc "Run `#{unquote(name)}` as trusted code. Returns the changed record."
       def unquote(:"#{name}!")(record, params \\ %{}, opts \\ []),
         do: EntiaWorld.Action.run!(record, unquote(name), params, opts)
     end
@@ -132,11 +132,24 @@ defmodule EntiaWorld.Action do
     run({world!(schema, opts), Record.address(record)}, name, params, opts)
   end
 
-  @doc "Run an action on a record in the caller's transaction, without asking who calls."
+  @doc """
+  Run an action on a record without asking who calls. Joins the caller's
+  transaction, where a refusal rolls back. Alone it commits, or raises.
+  """
   @spec run!(struct(), atom(), Actor.params(), keyword()) :: struct()
-  def run!(%schema{} = record, name, params, opts \\ []),
-    do:
-      Record.command!(world!(schema, opts), record, @trusted, name, Map.new(params), opts).record
+  def run!(%schema{} = record, name, params, opts \\ []) do
+    world = world!(schema, opts)
+    run = fn -> Record.command!(world, record, @trusted, name, Map.new(params), opts).record end
+
+    if Transaction.database() do
+      run.()
+    else
+      case World.transaction(world, run) do
+        {:ok, record} -> record
+        {:error, reason} -> raise "#{inspect(schema)} refused #{name}: #{inspect(reason)}"
+      end
+    end
+  end
 
   defp world!(schema, opts) do
     opts[:world] || (function_exported?(schema, :__actor_world__, 0) && schema.__actor_world__()) ||

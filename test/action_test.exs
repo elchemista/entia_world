@@ -110,7 +110,12 @@ defmodule EntiaWorld.ActionTest do
              end)
 
     assert Records.get(w.db, Pilot, "ada").duels == 2
-    assert_raise ArgumentError, ~r/transaction/, fn -> Pilot.duel!(ada) end
+    assert Pilot.duel!(ada).duels == 3
+    assert Records.get(w.db, Pilot, "ada").duels == 3
+
+    assert_raise RuntimeError, ~r/refused duel: :not_found/, fn ->
+      Pilot.duel!(%Pilot{id: "x"})
+    end
   end
 
   test "a record is authorized for whoever asks", %{w: w} do
