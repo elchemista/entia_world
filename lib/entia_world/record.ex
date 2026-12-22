@@ -285,7 +285,8 @@ defmodule EntiaWorld.Record do
   def stage(%{record: %schema{} = row} = actor, ctx, opts) do
     # Some callbacks (in particular :info) prepare outside the commit. Fence
     # their updates to the same revision even when the record was not read here.
-    if ctx.changes != %{} or ctx.mission != actor.mission or ctx.outbox != [] do
+    # A record created in this transaction has no revision to fence.
+    if actor.revision && (ctx.changes != %{} or ctx.mission != actor.mission or ctx.outbox != []) do
       EntiaDB.Transaction.remember(schema, Objects.key(row), actor.revision, row)
     end
 

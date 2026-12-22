@@ -19,7 +19,7 @@ defmodule EntiaWorld.World do
     :owner,
     :projection,
     :cells,
-    transaction_options: [retries: 8]
+    transaction_options: [retries: 15]
   ]
 
   @type t :: %__MODULE__{

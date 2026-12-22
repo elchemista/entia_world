@@ -12,6 +12,7 @@ defmodule Playground.Citizen do
   command :walk
 
   @impl true
+  def handle_create(%{gift: gold}, ctx), do: set(ctx, :gold, gold)
   def handle_create(_, ctx), do: ctx
 
   @impl true

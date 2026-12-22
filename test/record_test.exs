@@ -33,6 +33,24 @@ defmodule EntiaWorld.RecordTest do
     assert {:error, :not_found} = World.get(w, {:citizen, "ada"})
   end
 
+  test "a creation callback can change the new record, also before more commands", %{w: w} do
+    assert {:ok, %{gold: 3}} =
+             World.transaction(w, fn ->
+               row = %CitizenRecord{id: "ada", city: "Turin"}
+               Record.insert!(w, :citizen, row, %{gift: 3}).record
+             end)
+
+    assert %{gold: 3, city: "Turin"} = Records.get(w.db, CitizenRecord, "ada")
+
+    assert {:ok, _} =
+             World.transaction(w, fn ->
+               Record.insert!(w, :citizen, %CitizenRecord{id: "bob"}, %{gift: 1})
+               Actor.transition!(w, {:citizen, "citizen:bob"}, {:command, :earn, %{gold: 4}, nil})
+             end)
+
+    assert %{gold: 5} = Records.get(w.db, CitizenRecord, "bob")
+  end
+
   test "an insert neither replaces a record nor hides it after a savepoint", %{w: w} do
     {:ok, _} = insert(w, id: "ada", gold: 7)
     assert {:error, _} = insert(w, id: "ada", gold: 0)

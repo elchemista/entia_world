@@ -237,7 +237,7 @@ For a longer example, [send 500 workers to one shared resource](../examples/mini
 
 - The default is `:durable` persistence with a write-ahead log. `persistence: {:buffered, 25}` batches disk writes and can lose recent changes on an abrupt shutdown.
 - The runtime usually patches only changed fields. Keep external effects out of callbacks and use idempotency keys for outside services.
-- Conflicts run again with a growing delay. A command allows two retries, `World.transaction/3`, `Actor.atomic/3` and `Actor.transaction/4` eight. Pass `retries:` to change it. An actor coordinating a transaction serves other work between attempts, so two actors can change each other.
+- Conflicts run again with a growing delay. A command allows two retries, `World.transaction/3`, `Actor.atomic/3` and `Actor.transaction/4` fifteen. Pass `retries:` to change it. An actor coordinating a transaction serves other work between attempts, so two actors can change each other.
 - An exception in a handler reaches the caller as `{:error, {:actor_exit, reason}}`. The process, its local state and the other actors keep running. A durable message that raises is tried three times. Later mail waits for it, to keep the order.
 - Work that a handler rejects, or that raised three times, is recorded in `ew_failure` and acknowledged. Removing an actor cancels its pending mail and reserves its identity against accidental reuse.
 - Increase the actor version and implement `migrate(old_version, state)` for schema changes. Use strings for dynamic values and atoms defined in code for names.
