@@ -231,6 +231,32 @@ The [benchmark](../bench/world.exs) runs 500 simulated agents with 32 concurrent
 | Discover nearby effects | Declare `emits :signal, radius: 10` and `reacts_to :signal`. `World.effects(actor)` returns matching sources. Your game chooses the reaction. |
 | Offer actions to players and agents | Implement `authorize/3`, then call `Actor.actions(actor, principal)` and `Actor.missions(actor, principal)`. Derive the principal and observer identity from the authenticated session. |
 
+### Answer common questions without scanning the world
+
+These modules derive fast answers from committed records. One process owns each index. Any process can read it.
+
+| Question | Module |
+| --- | --- |
+| Which systems, houses or caravans are in view? | `EntiaWorld.Families` keeps the place of every group of bodies. It loads the bodies when somebody looks and lets them go after a quiet minute. |
+| What does one map cell show to its viewers? | `EntiaWorld.CellView` shares one process per open cell and sends only what changed. |
+| What does this kingdom own? | `EntiaWorld.Holdings` keeps an actor's records in memory. It computes a total once per change. |
+| Who is in this harbour, or headed for it? | `EntiaWorld.Directory` lists a row under every key you look for: harbour, owner, target. |
+| Which routes cross this storm? | `EntiaWorld.Pyramid` lists short routes in small cells and long ones in large cells. A search depends on the size of the storm, not on the number of routes. |
+| Which part of this screen has to be computed again? | `EntiaWorld.Tracked` remembers which record types each part read. |
+
+An index finds candidates. A command reads the records again in its transaction before it relies on them.
+
+### Finish a siege while everybody sleeps
+
+`EntiaWorld.Deadlines` stores work for an instant as one of your own Ecto records, together with a message for the actor that will settle it. Effects, new status and acknowledgement are one commit, so the work happens once, also after a crash. When it is refused, its effects are undone and your `retry/2` chooses the delay or gives up.
+
+```elixir
+# Start the sleeping actors that receive work, after their supervisor.
+{EntiaWorld.Inboxes, fn -> [{world, :fort}] end}
+```
+
+See the [record](../test/support/timer.ex), the [actor](../test/support/fort.ex) and the [tests](../test/deadlines_test.exs).
+
 For a longer example, [send 500 workers to one shared resource](../examples/mining.exs) with `mix run examples/mining.exs 500`. Follow the [mission phases](../examples/mining/expedition.ex), [shared resource](../examples/mining/asteroid.ex), and [capacity law](../examples/mining/capacity.ex). The demo checks every delivery and the final resource total.
 
 <details>
