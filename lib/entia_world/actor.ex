@@ -84,6 +84,15 @@ defmodule EntiaWorld.Actor do
         def __actor_record__, do: @actor_record
       end
 
+      if source = Keyword.get(unquote(opts), :world) do
+        @actor_world source
+        @doc false
+        def __actor_world__ do
+          {module, fun} = @actor_world
+          apply(module, fun, [])
+        end
+      end
+
       @actor_type Keyword.fetch!(unquote(opts), :type)
       @actor_version Keyword.get(unquote(opts), :version, 1)
       @runtime {:on_demand, 30_000}

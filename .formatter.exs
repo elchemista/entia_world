@@ -57,7 +57,10 @@ dsl = [
   modifier: 3,
   priority: 1,
   reacts_to: 2,
-  reacts_to: 1
+  reacts_to: 1,
+  action: 2,
+  action: 3,
+  on: 2
 ]
 
 [

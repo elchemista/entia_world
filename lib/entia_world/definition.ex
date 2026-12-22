@@ -8,8 +8,19 @@ defmodule EntiaWorld.Definition do
     quote do
       import EntiaWorld.Definition, only: :macros
       import EntiaWorld.Transition
+      import EntiaWorld.Action, only: [action: 2, action: 3, on: 2]
 
-      for name <- [:fields, :commands, :laws, :traits, :missions, :emitters, :reactions, :metrics] do
+      for name <- [
+            :fields,
+            :commands,
+            :laws,
+            :traits,
+            :missions,
+            :emitters,
+            :reactions,
+            :metrics,
+            :listeners
+          ] do
         Module.register_attribute(__MODULE__, name, accumulate: true)
       end
     end
@@ -90,7 +101,8 @@ defmodule EntiaWorld.Definition do
       metrics: list(mod, :metrics),
       missions: list(mod, :missions),
       emits: list(mod, :emitters),
-      reactions: EntiaWorld.Effect.reactions!(mod, list(mod, :reactions))
+      reactions: EntiaWorld.Effect.reactions!(mod, list(mod, :reactions)),
+      listeners: EntiaWorld.Action.check_listeners!(list(mod, :listeners))
     }
   end
 
@@ -178,6 +190,7 @@ defmodule EntiaWorld.Definition do
       metrics: unique!(Enum.flat_map(components, & &1.metrics), :metric),
       emits: emits,
       reactions: reactions,
+      listeners: Enum.flat_map(components, & &1.listeners),
       mode: mode,
       idle_timeout: timeout
     }

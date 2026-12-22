@@ -118,7 +118,7 @@ defmodule EntiaWorld.Engine do
 
   defp permitted(actor, %{kind: kind, name: name, from: as})
        when kind in [:command, :start, :remove],
-       do: authorize(actor, name, as)
+       do: if(EntiaWorld.Action.trusted?(as), do: :ok, else: authorize(actor, name, as))
 
   defp permitted(_, _), do: :ok
 

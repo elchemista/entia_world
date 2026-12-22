@@ -257,7 +257,11 @@ defmodule EntiaWorld.Store do
 
       for op <- history(actor, ctx), do: Transaction.stage(op)
 
-      if Enum.any?(next.outbox, &match?({:emit, _, _}, &1)), do: notify_later(actor, next)
+      if Enum.any?(next.outbox, &match?({:emit, _, _}, &1)) do
+        EntiaWorld.Action.react(actor, next)
+        notify_later(actor, next)
+      end
+
       {:ok, next}
     end
   end

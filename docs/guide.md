@@ -246,6 +246,35 @@ These modules derive fast answers from committed records. One process owns each 
 
 An index finds candidates. A command reads the records again in its transaction before it relies on them.
 
+### Call an actor like a function, and let its event move the next one
+
+`action` writes a command where the state lives and gives it a name to call. `on` says what an actor does when something happens to another.
+
+```elixir
+defmodule Realm.Ship do
+  use EntiaWorld.Actor, type: :ship
+  field :port, :id
+
+  action dock(%{port: port}, ctx), params: [port: :id] do
+    ctx |> set(:port, port) |> emit(:docked, port: port)
+  end
+end
+
+defmodule Realm.Port do
+  use EntiaWorld.Actor, type: :port
+  field :visits, :integer, default: 0
+  on :docked, run: :welcome, at: :port
+
+  action welcome(_, ctx), do: set(ctx, :visits, ctx.state.visits + 1)
+end
+
+Realm.Ship.dock(ship, %{port: 7}, as: player)
+```
+
+The ship does not know the port. The welcome is a durable message, done once in the process of the port. Add `now: true` to `on` when both must change in one commit: a refusal of the port then refuses the docking. `Realm.Ship.dock!(record, params)` is for server code that is already in a transaction and has checked who asks.
+
+See [the module](../lib/entia_world/action.ex) and [its tests](../test/action_test.exs).
+
 ### Finish a siege while everybody sleeps
 
 `EntiaWorld.Deadlines` stores work for an instant as one of your own Ecto records, together with a message for the actor that will settle it. Effects, new status and acknowledgement are one commit, so the work happens once, also after a crash. When it is refused, its effects are undone and your `retry/2` chooses the delay or gives up.
