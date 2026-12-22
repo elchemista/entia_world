@@ -101,4 +101,10 @@ defmodule EntiaWorld.HoldingsTest do
     :ok = Holdings.load(held, rows, revision)
     assert gold(held) == [{"bob", 2}]
   end
+
+  test "the number of derived values is a choice of the owner", %{db: db} do
+    held = Holdings.open(db, :small, [Citizen], max_derived: 2)
+    for n <- 1..5, do: assert(Holdings.derive(held, Citizen, n, fn -> n end) == n)
+    assert :ets.info(held.derived, :size) <= 2
+  end
 end

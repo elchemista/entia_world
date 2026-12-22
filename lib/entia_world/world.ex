@@ -77,6 +77,7 @@ defmodule EntiaWorld.World do
       placements: EntiaWorld.Placement.check!(plugins!(mod, :placements, :place, 2)),
       sensors: plugins!(mod, :sensors, :radius, 1),
       subscribers: EntiaWorld.Subscriber.index!(plugins!(mod, :subscribers, :handle_event, 3)),
+      listeners: EntiaWorld.Action.listeners!(actors),
       recovery_checks: plugins!(mod, :recovery_checks, :scan, 2),
       actors: actors,
       extensions: Definition.list(mod, :extensions),

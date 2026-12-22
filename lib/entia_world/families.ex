@@ -2,8 +2,8 @@ defmodule EntiaWorld.Families do
   @moduledoc """
   Trees of objects placed on a grid, of which only the visited ones are awake.
 
-  A family is a root and everything attached to it, directly or not: a star
-  with planets, moons and stations, or a convoy. Of every family the projection
+  A family is a root and everything attached to it, directly or not: a house
+  with its rooms and furniture, a caravan, a star with its planets. Of every family the projection
   remembers where it is, how far it reaches and who belongs to it. The bodies
   stay in EntiaDB until somebody asks for them: `bodies/2` wakes their families,
   and a family nobody reads for `:idle` milliseconds goes back to sleep. A world
@@ -24,7 +24,7 @@ defmodule EntiaWorld.Families do
   The callback module is pure. It turns rows into bodies, names the parent of
   a body and computes the rows and envelope of one family:
 
-      defmodule Sky do
+      defmodule Village do
         @behaviour EntiaWorld.Families
         def frame(_id, _objects, _roots, _previous), do: {%{scale: 1}, []}
         def body(id, row), do: %{id: id, x: row["x"], y: row["y"], parent: row["parent"]}
@@ -32,8 +32,8 @@ defmodule EntiaWorld.Families do
         def family(root, members, _), do: %{at: {root.x, root.y}, radius: length(members), rows: []}
       end
 
-      {:ok, _} = EntiaWorld.Families.start_link(name: :sky, module: Sky, arg: 1,
-        db: db, selector: {:type, :star}, type: :star, cell_size: 32)
+      {:ok, _} = EntiaWorld.Families.start_link(name: :village, module: Village, arg: 1,
+        db: db, selector: {:type, :building}, type: :building, cell_size: 32)
 
   The first reader builds the projection. `sync/1` waits for every commit made
   before the call, for a writer that reads back its own change.

@@ -25,14 +25,20 @@ defmodule EntiaWorld.Deadlines do
         def failed(timer, reason, _at), do: Game.warn(timer, reason)
       end
 
-      # in a transaction
-      Deadlines.put(world, [%Game.Timer{unique_key: "fort:7", due_at: at, fort_id: 7}])
-
-      # in the actor, which declares `trait(:atomic_mail)`
-      def handle_message("deadline", %{"id" => id}, ctx) do
-        Deadlines.deliver(ctx.world, Game.Timer, id)
-        ctx
+      # in an action, or `Deadlines.put(world, [timer])` in a transaction
+      action besiege(_, ctx) do
+        set_deadline(ctx, %Game.Timer{unique_key: "fort:7", due_at: at, fort_id: 7})
       end
+
+      # in the actor that settles it
+      settles Game.Timer
+
+  `settles` is all the actor needs. One that has to prepare something first can
+  declare `trait(:atomic_mail)` and call `deliver/4` from its own
+  `handle_message("deadline", %{"id" => id}, ctx)`.
+
+  `resolve/2`, or `resolve/3` with the world, runs in the process of the actor. It can change records and act on
+  other actors, not on the one that is running it.
   """
   alias EntiaDB.Ecto, as: Objects
   alias EntiaDB.Transaction
@@ -46,6 +52,9 @@ defmodule EntiaWorld.Deadlines do
   @callback address(deadline()) :: Actor.address()
   @doc "Apply the effects in the current transaction. Raise or roll back to refuse."
   @callback resolve(deadline(), DateTime.t()) :: term()
+  @doc "The same, for effects on the actors of the world that holds the deadline."
+  @callback resolve(deadline(), DateTime.t(), World.t()) :: term()
+  @optional_callbacks resolve: 2, resolve: 3
   @doc "Seconds before the next attempt, given how many have failed."
   @callback retry(reason :: term(), attempts :: pos_integer()) :: non_neg_integer() | :give_up
   @doc "The last attempt failed. Runs in the commit that records it."
@@ -85,7 +94,7 @@ defmodule EntiaWorld.Deadlines do
         :early
 
       {:due, deadline} ->
-        settle(deadline, at)
+        settle(world, deadline, at)
 
       :over ->
         :over
@@ -98,7 +107,7 @@ defmodule EntiaWorld.Deadlines do
   def run(world, schema, id, at) do
     World.transaction(world, fn ->
       case due(world, schema, id, at) do
-        {:due, deadline} -> settle(deadline, at)
+        {:due, deadline} -> settle(world, deadline, at)
         {:early, _} -> :early
         :over -> :over
       end
@@ -129,9 +138,9 @@ defmodule EntiaWorld.Deadlines do
   def effective(%{due_at: due, retry_at: nil}), do: due
   def effective(%{due_at: due, retry_at: retry}), do: Enum.max([due, retry], DateTime)
 
-  defp settle(%schema{} = deadline, at) do
+  defp settle(world, %schema{} = deadline, at) do
     # A lost race refuses the whole transaction and never arrives here.
-    case Transaction.savepoint(fn -> attempt(deadline, at) end) do
+    case Transaction.savepoint(fn -> attempt(world, deadline, at) end) do
       {:ok, _} ->
         attempts = deadline.attempts + 1
         update(deadline, status: "completed", attempts: attempts, retry_at: nil, last_error: nil)
@@ -143,8 +152,10 @@ defmodule EntiaWorld.Deadlines do
     :ok
   end
 
-  defp attempt(%schema{} = deadline, at) do
-    schema.resolve(deadline, at)
+  defp attempt(world, %schema{} = deadline, at) do
+    if function_exported?(schema, :resolve, 3),
+      do: schema.resolve(deadline, at, world),
+      else: schema.resolve(deadline, at)
   rescue
     error ->
       Logger.error(
@@ -177,7 +188,10 @@ defmodule EntiaWorld.Deadlines do
     at = Integer.floor_div(DateTime.to_unix(effective(deadline), :microsecond) + 999, 1000)
 
     :ok =
-      Transaction.stage({:send, {:actor, type, id}, :deadline, %{"id" => deadline.id}, at: at})
+      Transaction.stage(
+        {:send, {:actor, type, id}, :deadline,
+         %{"of" => schema.__schema__(:source), "id" => deadline.id}, at: at}
+      )
 
     deadline
   end

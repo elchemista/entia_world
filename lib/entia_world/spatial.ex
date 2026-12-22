@@ -1,7 +1,7 @@
 defmodule EntiaWorld.Spatial do
   @moduledoc """
   In-memory index of circular envelopes over the world grid. An envelope
-  encloses everything one entry can reach, such as a star with its orbits.
+  encloses everything one entry can reach, such as a tower with the ground it guards.
   The index answers which entries may be visible in a cell. The application
   evaluates exact positions when it observes them.
 

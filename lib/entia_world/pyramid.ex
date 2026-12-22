@@ -2,8 +2,8 @@ defmodule EntiaWorld.Pyramid do
   @moduledoc """
   Cells of a grid with several sizes, to list paths and areas of any length.
 
-  A shape is listed at the finest level where it covers few cells: a hop
-  between two moons in small cells, a journey across the galaxy in large ones.
+  A shape is listed at the finest level where it covers few cells: a walk
+  across a square in small cells, a road across the kingdom in large ones.
   Whoever looks at an area asks each level for the cells over it. The work
   depends on the size of the area, not on how many shapes exist nor on how long
   they are, and no shape has to be compared with everything.
@@ -11,6 +11,10 @@ defmodule EntiaWorld.Pyramid do
   Cells are `{level, x, y}`, meant as keys of an `EntiaWorld.Directory`. A cell
   finds candidates. The caller decides on the exact geometry. A shape too large
   even for the last level has no cells: list it apart.
+
+  The limits suit most maps. `cells:` changes how many cells a shape is listed in
+  (16) or how many a search looks at (256) before it gives up with `:many`. Any
+  combination finds the same shapes.
 
       keys = Pyramid.path([{{0, 0}, {900, 40}}], 32)
       Pyramid.over({100, 0, 120, 10}, 32)
@@ -29,18 +33,23 @@ defmodule EntiaWorld.Pyramid do
   @looked_up 256
 
   @doc "Cells crossed by a path of `{from, to}` steps."
-  @spec path([{point(), point()}], number()) :: [cell()]
-  def path(steps, size), do: finest(&walk(steps, &1, @listed), size, 0)
+  @spec path([{point(), point()}], number(), keyword()) :: [cell()]
+  def path(steps, size, opts \\ []) do
+    limit = Keyword.get(opts, :cells, @listed)
+    finest(&walk(steps, &1, limit), size, 0)
+  end
 
   @doc "Cells touched by a box."
-  @spec area(box(), number()) :: [cell()]
-  def area(box, size),
-    do: finest(&if(count(box, &1) <= @listed, do: cover(box, &1), else: :many), size, 0)
+  @spec area(box(), number(), keyword()) :: [cell()]
+  def area(box, size, opts \\ []) do
+    limit = Keyword.get(opts, :cells, @listed)
+    finest(&if(count(box, &1) <= limit, do: cover(box, &1), else: :many), size, 0)
+  end
 
   @doc "Cells of every level that can list something inside a box, or `:many`."
-  @spec over(box(), number()) :: {:ok, [cell()]} | :many
-  def over(box, size) do
-    if count(box, size) > @looked_up do
+  @spec over(box(), number(), keyword()) :: {:ok, [cell()]} | :many
+  def over(box, size, opts \\ []) do
+    if count(box, size) > Keyword.get(opts, :cells, @looked_up) do
       :many
     else
       {:ok,
@@ -49,16 +58,18 @@ defmodule EntiaWorld.Pyramid do
   end
 
   @doc "Cells of every level that can list something along a path, or `:many`."
-  @spec along([{point(), point()}], number()) :: {:ok, [cell()]} | :many
-  def along(steps, size) do
-    case walk(steps, size, @looked_up) do
+  @spec along([{point(), point()}], number(), keyword()) :: {:ok, [cell()]} | :many
+  def along(steps, size, opts \\ []) do
+    limit = Keyword.get(opts, :cells, @looked_up)
+
+    case walk(steps, size, limit) do
       :many ->
         :many
 
       _ ->
         # Wider levels cross fewer cells.
         {:ok,
-         for level <- 0..@top, {x, y} <- walk(steps, size * @factor ** level, @looked_up) do
+         for level <- 0..@top, {x, y} <- walk(steps, size * @factor ** level, limit) do
            {level, x, y}
          end}
     end

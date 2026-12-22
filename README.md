@@ -154,6 +154,7 @@ mix run examples/crypt.exs 21   # Six tiles away. The skeleton survives.
 ```
 
 - **Empires** · Run `mix run examples/realm.exs`. A passive market adds four gold to a resident empire’s treasury.
+- **A tavern** · Run `mix run examples/tavern.exs`. Guests and a cat compete for chairs, and the stew is served on time even if the inn closes meanwhile.
 - **Crafting** · [Open Ironvale in Livebook](https://livebook.dev/run?url=https%3A%2F%2Fgithub.com%2Felchemista%2Fentia_world%2Fblob%2Fmain%2Flivebooks%2Fironvale.livemd). Race for the last ingot, close the world, then reopen it to see who receives the sword.
 - **Autonomous missions** · [Send 500 fleets to one asteroid](examples/mining.exs). Each fleet mines, returns, and unloads while its owner is offline.
 - **AI agents** · [Inspect available actions, preview commands, and observe nearby actors](docs/guide.md#let-an-agent-preview-an-attack).

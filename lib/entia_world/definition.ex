@@ -8,8 +8,19 @@ defmodule EntiaWorld.Definition do
     quote do
       import EntiaWorld.Definition, only: :macros
       import EntiaWorld.Transition
+      import EntiaWorld.Action, only: [action: 2, action: 3, on: 2]
 
-      for name <- [:fields, :commands, :laws, :traits, :missions, :emitters, :reactions, :metrics] do
+      for name <- [
+            :fields,
+            :commands,
+            :laws,
+            :traits,
+            :missions,
+            :emitters,
+            :reactions,
+            :metrics,
+            :listeners
+          ] do
         Module.register_attribute(__MODULE__, name, accumulate: true)
       end
     end
@@ -90,7 +101,8 @@ defmodule EntiaWorld.Definition do
       metrics: list(mod, :metrics),
       missions: list(mod, :missions),
       emits: list(mod, :emitters),
-      reactions: EntiaWorld.Effect.reactions!(mod, list(mod, :reactions))
+      reactions: EntiaWorld.Effect.reactions!(mod, list(mod, :reactions)),
+      listeners: EntiaWorld.Action.check_listeners!(list(mod, :listeners))
     }
   end
 
@@ -172,15 +184,28 @@ defmodule EntiaWorld.Definition do
       missions: missions,
       interactions: EntiaWorld.Interaction.compile!(commands, missions),
       relations: relations,
+      settles: settled(mod),
       visual: art.visual,
       art: art.art,
       variants: art.variants,
       metrics: unique!(Enum.flat_map(components, & &1.metrics), :metric),
       emits: emits,
       reactions: reactions,
+      listeners: Enum.flat_map(components, & &1.listeners),
       mode: mode,
       idle_timeout: timeout
     }
+  end
+
+  defp settled(mod) do
+    for schema <- list(mod, :settled), into: %{} do
+      Code.ensure_compiled!(schema)
+
+      unless Enum.any?([2, 3], &function_exported?(schema, :resolve, &1)),
+        do: raise(ArgumentError, "missing #{inspect(schema)}.resolve/2 or /3")
+
+      {schema.__schema__(:source), schema}
+    end
   end
 
   defp variant_field!(fields, variants) when map_size(variants) == 0, do: fields
@@ -236,12 +261,9 @@ defmodule EntiaWorld.Definition do
     end
   end
 
-  def defaults(fields) do
-    for {key, {_, opts}} <- fields,
-        Keyword.has_key?(opts, :default),
-        into: %{},
-        do: {key, opts[:default]}
-  end
+  # A field nobody has set is nil, not missing: a rule that matches on it must
+  # not be skipped in silence.
+  def defaults(fields), do: Map.new(fields, fn {key, {_, opts}} -> {key, opts[:default]} end)
 
   def validate_params(nil, _), do: :ok
 

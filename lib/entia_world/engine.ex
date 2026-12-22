@@ -118,7 +118,7 @@ defmodule EntiaWorld.Engine do
 
   defp permitted(actor, %{kind: kind, name: name, from: as})
        when kind in [:command, :start, :remove],
-       do: authorize(actor, name, as)
+       do: if(EntiaWorld.Action.trusted?(as), do: :ok, else: authorize(actor, name, as))
 
   defp permitted(_, _), do: :ok
 
@@ -175,6 +175,15 @@ defmodule EntiaWorld.Engine do
   defp dispatch(%{abilities: abilities}, %{kind: :event, name: :ew_expire_item} = ctx, payload)
        when is_map_key(abilities, EntiaWorld.Inventory),
        do: EntiaWorld.Inventory.expire(payload, ctx)
+
+  defp dispatch(%{settles: settles}, %{kind: :message, name: "deadline"} = ctx, %{
+         "of" => source,
+         "id" => id
+       })
+       when is_map_key(settles, source) do
+    EntiaWorld.Deadlines.deliver(ctx.world, settles[source], id)
+    ctx
+  end
 
   defp dispatch(%{module: mod}, ctx, payload) do
     fun = if ctx.kind == :event, do: :handle_event, else: :handle_message

@@ -40,7 +40,7 @@ defmodule EntiaWorld.Record do
     binding = binding_for(schema)
     unless binding && binding[:schema] == schema, do: raise(ArgumentError, "unbound actor record")
     owner = owner!(row, opts[:owner], from)
-    address = {schema.__actor__().type, address(binding, Objects.key(row))}
+    address = address(row)
     params = if at = opts[:at], do: Map.put(params, :at, at), else: params
 
     now =
@@ -135,7 +135,15 @@ defmodule EntiaWorld.Record do
     end
   end
 
-  defp address(binding, id) do
+  @doc "Address of the actor bound to a record."
+  @spec address(struct()) :: Actor.address()
+  def address(%schema{} = row),
+    do: {schema.__actor__().type, address(binding_for(schema), Objects.key(row))}
+
+  @doc false
+  def address(nil, id), do: id
+
+  def address(binding, id) do
     case Keyword.get(binding, :prefix, "") do
       "" -> id
       prefix -> prefix <> to_string(id)
