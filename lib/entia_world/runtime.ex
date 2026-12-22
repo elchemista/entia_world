@@ -14,6 +14,8 @@ defmodule EntiaWorld.Runtime do
   # runs after this process has served the other one.
   @prepare_ms 500
   @crash_attempts 3
+  # An actor that never rests never hibernates. Drop what heavy work left behind.
+  @large_heap 2 * 1024 * 1024
 
   def activate(world, {type, _} = address) do
     case Actor.whereis(world, address) do
@@ -155,12 +157,18 @@ defmodule EntiaWorld.Runtime do
     # Another activation can win while a crashed resident is restarting.
     # An ignored duplicate must not cause another supervisor restart.
     case GenServer.start_link(__MODULE__, args,
-           hibernate_after: 500,
+           hibernate_after: hibernate_after(world, address),
            name: Actor.via(world, address)
          ) do
       {:error, {:already_started, _}} -> :ignore
       result -> result
     end
+  end
+
+  # A resident rests by its own idle_timeout, which counts work and not the
+  # renewals of its lease. Waking up costs a new heap: do not nap between clicks.
+  defp hibernate_after(world, {type, _}) do
+    if World.definition!(world, type).mode == :resident, do: :infinity, else: 500
   end
 
   @impl true
@@ -178,6 +186,7 @@ defmodule EntiaWorld.Runtime do
           address: address,
           module: module,
           lease: lease,
+          large: @large_heap,
           local: nil,
           deadline: nil,
           failed: nil,
@@ -227,6 +236,9 @@ defmodule EntiaWorld.Runtime do
     end
   end
 
+  # The caller already has its answer.
+  def handle_continue(:collect, state), do: {:noreply, collect(state)}
+
   # A resident restarts at once. Slow down one that cannot start, so that it
   # does not use up the restart budget shared with every other actor.
   defp activate_local(module, actor) do
@@ -246,7 +258,7 @@ defmodule EntiaWorld.Runtime do
 
   def handle_call({:ew_prepare, request, now, revision}, _, state) do
     result = guarded(state, fn -> prepare_change(state, request, now, revision) end)
-    {:reply, result, touch(state)}
+    {:reply, result, touch(state), {:continue, :collect}}
   end
 
   def handle_call({:ew_dispatch, request}, from, state) do
@@ -255,7 +267,7 @@ defmodule EntiaWorld.Runtime do
     case result do
       {:ok, %{removal: nil} = ctx} ->
         state = touch(%{state | local: ctx.local})
-        {:reply, Engine.response(result), state}
+        {:reply, Engine.response(result), state, {:continue, :collect}}
 
       {:ok, _} ->
         next = retire(state)
@@ -276,7 +288,7 @@ defmodule EntiaWorld.Runtime do
   def handle_call(request, from, state) do
     if function_exported?(state.module, :handle_call, 3) do
       {:reply, reply, local} = state.module.handle_call(request, from, state.local)
-      {:reply, reply, touch(%{state | local: local})}
+      {:reply, reply, touch(%{state | local: local}), {:continue, :collect}}
     else
       {:reply, {:error, :unhandled_call}, state}
     end
@@ -316,7 +328,10 @@ defmodule EntiaWorld.Runtime do
     case DB.renew(state.lease, @lease_ms) do
       {:ok, _} ->
         Process.send_after(self(), :ew_renew, div(@lease_ms, 2))
-        {:noreply, state}
+        # No idle check pending means that the actor was resting.
+        if is_nil(state.deadline),
+          do: {:noreply, state, :hibernate},
+          else: {:noreply, state}
 
       {:error, reason} ->
         {:stop, reason, state}
@@ -543,7 +558,23 @@ defmodule EntiaWorld.Runtime do
     end
   end
 
-  defp active(state), do: {:noreply, touch(state)}
+  defp active(state), do: {:noreply, state |> touch() |> collect()}
+
+  # Records live in ETS and in the database, so a large heap is mostly garbage.
+  # When it is not, wait until it doubles instead of collecting after each message.
+  defp collect(state) do
+    if memory() >= state.large do
+      :erlang.garbage_collect()
+      %{state | large: max(@large_heap, 2 * memory())}
+    else
+      state
+    end
+  end
+
+  defp memory do
+    {:memory, bytes} = Process.info(self(), :memory)
+    bytes
+  end
 
   # Only one idle check is armed. Busy actors just move the deadline. The
   # GenServer may already be hibernating before the policy passivates it.

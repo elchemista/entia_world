@@ -91,7 +91,7 @@ defmodule EntiaWorld.RecordTest do
     end
 
     results = Task.async_stream(1..40, work, max_concurrency: 10, timeout: 60_000)
-    assert Enum.all?(results, fn {:ok, r} -> r in [:ok, {:ok, :ok}] end)
+    assert Enum.reject(results, fn {:ok, r} -> r in [:ok, {:ok, :ok}] end) == []
     assert %{gold: 40} = Records.get(w.db, CitizenRecord, "ada")
     assert %{gold: 20} = Records.get(w.db, CitizenRecord, "bob")
   end

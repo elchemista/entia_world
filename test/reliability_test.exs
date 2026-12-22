@@ -40,6 +40,17 @@ defmodule EntiaWorld.ReliabilityTest do
     assert failure["reason"] =~ "poison"
   end
 
+  test "heavy work leaves no large heap behind, also in an actor that never rests", ctx do
+    %{w: w, a: a} = ctx
+
+    assert {:ok, 300_000} =
+             Actor.transaction(w, Actor.address(a), fn -> length(Enum.to_list(1..300_000)) end)
+
+    assert Actor.call(a, :ping) == :pong
+    assert {:memory, bytes} = Process.info(Actor.whereis(a), :memory)
+    assert bytes < 2 * 1024 * 1024
+  end
+
   test "two actors commanding each other do not wait for one another", ctx do
     %{w: w, a: a, b: b} = ctx
 
