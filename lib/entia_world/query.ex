@@ -12,19 +12,40 @@ defmodule EntiaWorld.Query do
   def find(world, opts) do
     with {:ok, limit} <- limit(opts),
          :ok <- known_type(world, opts[:type]) do
-      Enum.reduce_while(matching_types(world, opts), {:ok, []}, fn type, {:ok, acc} ->
-        scan_type(world, type, acc, limit)
-      end)
+      types = matching_types(world, opts)
+
+      if filters = opts[:where],
+        do: find_indexed(world, types, filters, limit),
+        else: Enum.reduce_while(types, {:ok, []}, &scan_type(world, &1, &2, limit))
     end
   end
 
-  defp scan_type(world, type, acc, limit) do
-    with {:ok, rows, _} <- DB.scan(world.db, type, limit - length(acc)),
-         {:ok, values} <- load_rows(world, type, rows) do
-      result = acc ++ values
-      if length(result) == limit, do: {:halt, {:ok, result}}, else: {:cont, {:ok, result}}
-    else
+  defp find_indexed(_, [], _, _), do: {:ok, []}
+
+  defp find_indexed(world, [type], filters, limit) do
+    case EntiaWorld.Record.binding_for(World.definition!(world, type).module) do
+      nil -> {:error, :indexed_actor_required}
+      binding -> EntiaWorld.Record.find(world, type, binding, filters, limit)
+    end
+  end
+
+  defp find_indexed(_, _, _, _), do: {:error, :indexed_actor_required}
+
+  defp scan_type(world, type, {:ok, acc}, limit) do
+    case scan(world, type, limit - length(acc)) do
+      {:ok, values} when length(acc) + length(values) == limit -> {:halt, {:ok, acc ++ values}}
+      {:ok, values} -> {:cont, {:ok, acc ++ values}}
       error -> {:halt, error}
+    end
+  end
+
+  defp scan(world, type, size) do
+    case EntiaWorld.Record.binding_for(World.definition!(world, type).module) do
+      nil ->
+        with {:ok, rows, _} <- DB.scan(world.db, type, size), do: load_rows(world, type, rows)
+
+      binding ->
+        EntiaWorld.Record.find(world, type, binding, binding[:where] || [], size)
     end
   end
 
@@ -42,8 +63,16 @@ defmodule EntiaWorld.Query do
   end
 
   def children(actor, type, opts) do
-    group = {:group, Store.group(actor.type, type), actor.id}
-    select(actor.world, [group], Keyword.delete(opts, :type), nil, fn _ -> true end)
+    child = World.definition!(actor.world, type)
+
+    if EntiaWorld.Record.binding_for(child.module) do
+      id = if actor.record, do: elem(Store.identity(actor), 2), else: actor.id
+      field = EntiaWorld.Definition.reference(actor.type)
+      find(actor.world, Keyword.merge(opts, type: type, where: [{field, id}]))
+    else
+      group = {:group, Store.group(actor.type, type), actor.id}
+      select(actor.world, [group], Keyword.delete(opts, :type), nil, fn _ -> true end)
+    end
   end
 
   def nearby(world, point, opts), do: around(world, point, opts, nil, fn _ -> true end)
@@ -122,17 +151,25 @@ defmodule EntiaWorld.Query do
 
   defp observation_radius(_, _, _), do: {:error, :invalid_radius}
 
-  defp viewer(world, {type, id}, nil) do
-    with :ok <- known_type(world, type),
-         {:ok, fields} <- DB.get(world.db, DB.object(type, id), fields: [:x, :y]) do
-      {:ok, %{state: Store.project(fields, [:x, :y])}}
-    else
-      {:error, %DB.Error{code: :not_found}} -> {:error, :not_found}
-      error -> error
+  defp viewer(world, {type, id} = address, nil) do
+    with :ok <- known_type(world, type) do
+      if EntiaWorld.Record.binding_for(World.definition!(world, type).module) do
+        World.get(world, address)
+      else
+        position(world, type, id)
+      end
     end
   end
 
   defp viewer(world, address, _policy), do: World.get(world, address)
+
+  defp position(world, type, id) do
+    case DB.get(world.db, DB.object(type, id), fields: [:x, :y]) do
+      {:ok, fields} -> {:ok, %{state: Store.project(fields, [:x, :y])}}
+      {:error, %DB.Error{code: :not_found}} -> {:error, :not_found}
+      error -> error
+    end
+  end
 
   defp projection(world, fields) do
     is_list(world.projection) and Enum.all?(fields, &(&1 in world.projection))

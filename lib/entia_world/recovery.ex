@@ -7,9 +7,12 @@ defmodule EntiaWorld.Recovery do
   alias EntiaWorld.{Actor, World}
   @callback scan(World.t(), pos_integer()) :: [{Actor.address(), atom(), Actor.params()}]
 
-  def run(world, limit) when is_integer(limit) and limit in 1..1000 do
+  def run(world, limit), do: run(world, limit, fn check -> check.scan(world, limit) end)
+
+  @doc "Use a supplied scanner for replay at a fixed clock, with the same global work budget."
+  def run(world, limit, scan) when is_integer(limit) and limit in 1..1000 do
     World.definition(world).recovery_checks
-    |> Stream.flat_map(& &1.scan(world, limit))
+    |> Stream.flat_map(scan)
     |> Stream.take(limit)
     |> Enum.map(fn {address, command, params} ->
       result =
@@ -21,5 +24,5 @@ defmodule EntiaWorld.Recovery do
     end)
   end
 
-  def run(_, _), do: {:error, :invalid_limit}
+  def run(_, _, _), do: {:error, :invalid_limit}
 end

@@ -44,8 +44,9 @@ defmodule EntiaWorld.Effect do
   @doc false
   def validate_modifiers!(modifiers) do
     for {key, op, value} <- modifiers do
-      unless is_atom(key) and (op == :set or (op in [:add, :multiply] and is_number(value))),
-        do: raise(ArgumentError, "invalid modifier #{inspect({key, op, value})}")
+      unless is_atom(key) and
+               (op == :set or (op in [:add, :multiply, :min, :max] and is_number(value))),
+             do: raise(ArgumentError, "invalid modifier #{inspect({key, op, value})}")
     end
 
     modifiers
@@ -107,15 +108,83 @@ defmodule EntiaWorld.Effect do
     end
   end
 
+  @doc "Describe a compiled emitter for a configurable world or a persisted zone."
+  @spec describe(map(), [atom() | String.t()]) :: map()
+  def describe(emitter, vocabulary) do
+    targets = if emitter.targets == :all, do: vocabulary, else: emitter.targets
+
+    {property, radius} =
+      case emitter.radius do
+        fixed when is_number(fixed) -> {"fixed", fixed}
+        key -> {to_string(key), emitter.options[:fallback] || 0.0}
+      end
+
+    modifiers =
+      Map.new(emitter.modifiers, fn {key, op, value} ->
+        {to_string(key), %{operation: to_string(op), value: value}}
+      end)
+
+    %{
+      effect: to_string(emitter.options[:effect] || emitter.name),
+      targets: Enum.map(targets, &to_string/1),
+      priority: emitter.priority,
+      radius_property: property,
+      radius: radius,
+      modifiers: modifiers
+    }
+  end
+
+  @doc "Apply the modifiers of ordered influences to a set of named metrics in one pass."
+  @spec resolve(map(), Enumerable.t()) :: {:ok, map()} | {:error, {:invalid_capability, term()}}
+  def resolve(base, influences) do
+    Enum.reduce_while(influences, {:ok, base}, fn influence, {:ok, values} ->
+      strength = field(influence, :intensity, field(influence, :strength, 1))
+
+      case apply_modifiers(values, field(influence, :modifiers, []), strength) do
+        {:ok, _} = result -> {:cont, result}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp field(map, key, fallback), do: Map.get(map, to_string(key), Map.get(map, key, fallback))
+
+  defp apply_modifiers(values, modifiers, strength) do
+    Enum.reduce_while(modifiers, {:ok, values}, fn modifier, {:ok, acc} ->
+      {key, op, amount} =
+        case modifier do
+          {_, _, _} = entry -> entry
+          {key, rule} -> {key, field(rule, :operation, nil), field(rule, :value, nil)}
+        end
+
+      case adjust(Map.get(acc, key), op, amount, strength) do
+        :invalid -> {:halt, {:error, {:invalid_capability, key}}}
+        {:ok, value} -> {:cont, {:ok, Map.put(acc, key, value)}}
+      end
+    end)
+  end
+
+  defp adjust(x, op, _, s) when op in [:set, :min, :max, "set", "min", "max"] and s <= 0,
+    do: {:ok, x}
+
+  defp adjust(_, op, v, _) when op in [:set, "set"], do: {:ok, v}
+
+  defp adjust(x, _, v, s) when not is_number(x) or not is_number(v) or not is_number(s),
+    do: :invalid
+
+  defp adjust(x, op, v, s) when op in [:add, "add"], do: {:ok, x + v * s}
+  defp adjust(x, op, v, 1) when op in [:multiply, "multiply"], do: {:ok, x * v}
+  defp adjust(x, op, v, s) when op in [:multiply, "multiply"], do: {:ok, x * (1 + (v - 1) * s)}
+  defp adjust(x, op, v, _) when op in [:min, "min"], do: {:ok, min(x, v)}
+  defp adjust(x, op, v, _) when op in [:max, "max"], do: {:ok, max(x, v)}
+  defp adjust(_, _, _, _), do: :invalid
+
   @doc "Apply declared modifiers to a value without changing the actor's stored base stat."
   def modify(effects, key, base) do
     for effect <- effects, {field, op, value} <- effect.modifiers, field == key, reduce: base do
       current ->
-        case op do
-          :add -> current + value
-          :multiply -> current * value
-          :set -> value
-        end
+        {:ok, adjusted} = adjust(current, op, value, 1)
+        adjusted
     end
   end
 

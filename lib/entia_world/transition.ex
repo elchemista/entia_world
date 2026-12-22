@@ -10,6 +10,7 @@ defmodule EntiaWorld.Transition do
     :id,
     :type,
     :revision,
+    :record,
     :before,
     :changes,
     :state,
@@ -91,7 +92,13 @@ defmodule EntiaWorld.Transition do
         [at: ms] when is_integer(ms) -> ms
       end
 
-    token = {ctx.revision, name}
+    # Several phases of a record can share one committed revision. A late
+    # delivery must not match a later visit to the same phase in that batch.
+    token =
+      if ctx.record,
+        do: {ctx.revision, name, System.unique_integer([:positive])},
+        else: {ctx.revision, name}
+
     ctx = %{ctx | mission: %{mission | phase: name, data: data, due: due, token: token}}
 
     if due,

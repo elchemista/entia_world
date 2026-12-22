@@ -18,7 +18,8 @@ defmodule EntiaWorld.World do
     :supervisor,
     :owner,
     :projection,
-    :cells
+    :cells,
+    transaction_options: [retries: 8]
   ]
 
   @type t :: %__MODULE__{
@@ -28,7 +29,8 @@ defmodule EntiaWorld.World do
           catalog: :ets.tid() | nil,
           db: EntiaDB.db(),
           selector: Grid.t(),
-          supervisor: pid() | nil,
+          supervisor: GenServer.server() | nil,
+          transaction_options: keyword(),
           owner: pid() | nil,
           projection: [atom()] | nil,
           cells: map() | nil
@@ -158,9 +160,10 @@ defmodule EntiaWorld.World do
     for {type, mod} <- definition(world).actors, trait in mod.__actor__().traits, do: type
   end
 
-  defp permitted?(%{ruleset: nil}, _type), do: :ok
+  @doc false
+  def permitted?(%{ruleset: nil}, _type), do: :ok
 
-  defp permitted?(world, type) do
+  def permitted?(world, type) do
     profile = Map.fetch!(definition(world).rulesets, world.ruleset)
     if type in profile.allow, do: :ok, else: {:error, :actor_not_allowed}
   end
@@ -213,6 +216,12 @@ defmodule EntiaWorld.World do
   def definition(world), do: world.module.__world__()
   def definition!(world, type), do: Map.fetch!(definition(world).actors, type).__actor__()
 
+  @doc "Commit every participating actor, outbox and acknowledgement in one database revision."
+  @spec transaction(t(), (-> value), keyword()) :: {:ok, value} | {:error, term()} when value: var
+  def transaction(world, fun, opts \\ []) do
+    EntiaDB.Transaction.run(world.db, fun, Keyword.merge(world.transaction_options, opts))
+  end
+
   @spec create_actor(t(), module(), Actor.params()) :: EntiaWorld.result(Actor.t())
   def create_actor(world, module, attrs) do
     {id, state} = Map.pop(Map.new(attrs), :id)
@@ -227,6 +236,11 @@ defmodule EntiaWorld.World do
       nil -> {:error, :unknown_actor}
       {:error, _} = error -> error
     end
+  end
+
+  defp start_actor(%{revision: nil} = actor, :resident) do
+    EntiaDB.Transaction.after_commit(fn -> Actor.activate(actor) end)
+    {:ok, actor}
   end
 
   defp start_actor(actor, :resident) do
@@ -268,6 +282,7 @@ defmodule EntiaWorld.World do
   def interactions(actor, target, opts \\ []),
     do: EntiaWorld.Interaction.list(actor, target, opts)
 
+  @doc "Find actors by type or trait. Pass where: [field: value] for an exact ordered record index."
   @spec find(t(), keyword()) :: EntiaWorld.result([Actor.t()])
   def find(world, opts \\ []), do: Query.find(world, opts)
 

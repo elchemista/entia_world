@@ -6,9 +6,22 @@ defmodule EntiaWorld.Actor do
   """
   alias EntiaWorld.{Definition, Engine, Runtime, Store, Transition, World}
 
-  defstruct [:world, :type, :id, :revision, :version, :state, :mission, migrated: false]
+  defstruct [
+    :data,
+    :record,
+    :world,
+    :type,
+    :id,
+    :revision,
+    :version,
+    :state,
+    :mission,
+    migrated: false
+  ]
 
   @type t :: %__MODULE__{
+          data: term(),
+          record: struct() | nil,
           world: World.t(),
           type: atom(),
           id: EntiaDB.key(),
@@ -25,7 +38,7 @@ defmodule EntiaWorld.Actor do
   @callback handle_create(map(), Transition.t()) :: Transition.result()
   @callback handle_activate(map(), Transition.t()) :: term()
   @callback handle_command(atom(), map(), Transition.t()) :: Transition.result()
-  @callback handle_message(atom(), map(), Transition.t()) :: Transition.result()
+  @callback handle_message(atom() | String.t(), map(), Transition.t()) :: Transition.result()
   @callback handle_event(atom(), map(), Transition.t()) :: Transition.result()
   @callback handle_call(term(), GenServer.from(), term()) :: {:reply, term(), term()}
   @callback handle_info(term(), Transition.t()) :: Transition.result()
@@ -62,6 +75,14 @@ defmodule EntiaWorld.Actor do
           belongs_to: 1,
           has_many: 1
         ]
+
+      if opts = Keyword.get(unquote(opts), :record) do
+        {fields, binding} = Keyword.pop(opts, :fields, [])
+        for {name, type, rules} <- fields, do: field(name, type, rules)
+        @actor_record binding
+        @doc false
+        def __actor_record__, do: @actor_record
+      end
 
       @actor_type Keyword.fetch!(unquote(opts), :type)
       @actor_version Keyword.get(unquote(opts), :version, 1)
@@ -117,6 +138,15 @@ defmodule EntiaWorld.Actor do
   @spec whereis(t()) :: pid() | nil
   def whereis(actor), do: whereis(actor.world, address(actor))
 
+  @doc "Find an active typed actor through the persistent object it represents."
+  @spec by_record(World.t(), EntiaDB.identity()) :: {pid(), address()} | nil
+  def by_record(world, identity) do
+    case Registry.lookup(EntiaWorld.Registry, {:record, world.db, identity}) do
+      [match] -> match
+      [] -> nil
+    end
+  end
+
   @spec whereis(World.t(), address()) :: pid() | nil
   def whereis(world, address), do: GenServer.whereis(via(world, address))
 
@@ -134,7 +164,7 @@ defmodule EntiaWorld.Actor do
   def deactivate(actor), do: Runtime.deactivate(actor)
 
   def subscribe(actor, opts \\ []),
-    do: EntiaDB.subscribe(actor.world.db, EntiaDB.object(actor.type, actor.id), opts)
+    do: EntiaDB.subscribe(actor.world.db, Store.identity(actor), opts)
 
   def actions(actor, as \\ nil) do
     for {name, {_, _, metadata}} <- definition(actor).commands,
@@ -151,7 +181,88 @@ defmodule EntiaWorld.Actor do
 
   @spec command(t(), atom(), params(), keyword()) :: response()
   def command(actor, name, params \\ %{}, opts \\ []) do
-    Runtime.call(actor, {:command, name, Map.new(params), opts[:as]})
+    dispatch(actor, {:command, name, Map.new(params), opts[:as]}, opts)
+  end
+
+  @doc """
+  Serialize a trusted server operation on the addressed actor. Commands
+  issued in the callback join its transaction. A nested call stays in
+  the coordinator process so it cannot block on another participant.
+
+  A conflict runs the callback again, up to `retries:` times (default: the
+  world's `transaction_options`). The actor serves other work in between.
+  """
+  @spec transaction(World.t(), address(), (-> value), keyword()) ::
+          {:ok, value} | {:error, term()}
+        when value: var
+  def transaction(world, address, operation, opts \\ []) do
+    if EntiaDB.Transaction.database() do
+      World.transaction(world, fn -> run_then(operation, opts[:after_commit]) end)
+    else
+      Runtime.transaction(world, address, operation, opts)
+    end
+  end
+
+  defp run_then(operation, nil), do: operation.()
+
+  defp run_then(operation, callback) do
+    value = operation.()
+    EntiaDB.Transaction.after_commit(callback)
+    value
+  end
+
+  @doc """
+  Execute commands under one optimistic commit. Each entry is an address,
+  command name and parameter map. A rejection aborts all participants.
+  Runtime-local state and external effects must not change in these commands.
+  """
+  @spec atomic(World.t(), [{address(), atom(), map()}], keyword()) :: EntiaWorld.result([term()])
+  def atomic(world, commands, opts \\ []) do
+    now = Keyword.get_lazy(opts, :now, fn -> System.system_time(:millisecond) end)
+
+    World.transaction(
+      world,
+      fn ->
+        for {address, name, params} <- commands do
+          request = {:command, name, Map.new(params), opts[:as]}
+          transition!(world, address, request, now: now).reply
+        end
+      end,
+      Keyword.take(opts, [:retries])
+    )
+  end
+
+  @doc """
+  Stage a transition in the caller's world transaction. Reloads the authoritative
+  state, including prior record changes. Aborts the whole attempt on failure.
+  """
+  @spec transition!(World.t(), address(), tuple(), keyword()) :: Transition.t()
+  def transition!(world, address, request, opts \\ []) do
+    unless EntiaDB.Transaction.database() == world.db and not is_nil(world.db),
+      do: raise(ArgumentError, "world transaction required")
+
+    with {:ok, actor} <- World.get(world, address),
+         :ok <- owner(actor, opts[:owner]),
+         {:ok, ctx} <- Runtime.stage(actor, request, opts) do
+      ctx
+    else
+      {:error, reason} -> EntiaDB.Transaction.rollback(reason)
+    end
+  end
+
+  defp owner(_, nil), do: :ok
+
+  defp owner(%{record: row}, {key, value}) do
+    if is_map(row) and Map.fetch(row, key) == {:ok, value}, do: :ok, else: {:error, :not_found}
+  end
+
+  defp dispatch(actor, request, opts) do
+    if EntiaDB.Transaction.database() do
+      ctx = transition!(actor.world, address(actor), request, opts)
+      Engine.response({:ok, ctx})
+    else
+      Runtime.call(actor, request)
+    end
   end
 
   @doc "Read an effective metric from current state, equipment, active items and spatial effects."
@@ -171,13 +282,18 @@ defmodule EntiaWorld.Actor do
 
   @spec start_mission(t(), atom(), params(), keyword()) :: response()
   def start_mission(actor, name, params \\ %{}, opts \\ []) do
-    Runtime.call(actor, {:start, name, Map.new(params), opts[:as]})
+    dispatch(actor, {:start, name, Map.new(params), opts[:as]}, opts)
   end
 
   @spec simulate(t(), atom(), params(), keyword()) :: EntiaWorld.result(Transition.t())
   def simulate(actor, name, params \\ %{}, opts \\ []) do
     with {:ok, current} <- reload(actor) do
-      Engine.prepare(current, {:command, name, Map.new(params), opts[:as]}, nil, opts[:now])
+      Engine.prepare(
+        current,
+        {:command, name, Map.new(params), opts[:as]},
+        current.data,
+        opts[:now]
+      )
     end
   end
 
@@ -188,13 +304,13 @@ defmodule EntiaWorld.Actor do
     end
   end
 
-  @doc "Queues durable work. Use deliver/5 inside a transition for atomic delivery."
-  @spec send(t(), atom(), params(), keyword()) :: EntiaWorld.result(EntiaDB.revision())
+  @doc "Queues durable work. Inside a transaction the delivery is staged until commit."
+  @spec send(t(), atom(), params(), keyword()) :: EntiaWorld.result(EntiaDB.revision() | :staged)
   def send(actor, name, payload \\ %{}, opts \\ []) do
     Store.enqueue(actor, :message, name, Map.new(payload), opts)
   end
 
-  @spec event(t(), atom(), params(), keyword()) :: EntiaWorld.result(EntiaDB.revision())
+  @spec event(t(), atom(), params(), keyword()) :: EntiaWorld.result(EntiaDB.revision() | :staged)
   def event(actor, name, payload \\ %{}, opts \\ []) do
     Store.enqueue(actor, :event, name, Map.new(payload), opts)
   end

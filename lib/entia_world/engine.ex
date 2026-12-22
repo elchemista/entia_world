@@ -5,14 +5,38 @@ defmodule EntiaWorld.Engine do
   def create(world, type, id, attrs) do
     spec = World.definition!(world, type)
 
-    with {:ok, state} <- Definition.initial(spec, attrs),
+    with nil <- EntiaWorld.Record.binding_for(spec.module),
+         {:ok, state} <- Definition.initial(spec, attrs),
          actor = %Actor{world: world, type: type, id: id, version: spec.version, state: state},
          {:ok, ctx} <- prepare(actor, {:create, :create, attrs, nil}, nil),
          {:ok, rev} <- Store.commit(actor, ctx, world.db, nil) do
-      {:ok, %{actor | revision: rev, state: ctx.state, mission: ctx.mission}}
+      revision = if rev != :staged, do: rev
+      {:ok, %{actor | revision: revision, state: ctx.state, mission: ctx.mission}}
     else
+      binding when is_list(binding) -> {:error, :record_required}
       {:error, %EntiaDB.Error{code: :revision_conflict}} -> {:error, :already_exists_or_removed}
       error -> error
+    end
+  end
+
+  @doc "Evaluate a detached scenario without reading or persisting an actor."
+  @spec preview(World.t(), Actor.address(), map(), tuple(), keyword()) ::
+          EntiaWorld.result(Transition.t())
+  def preview(world, {type, id}, attrs, request, opts \\ []) do
+    spec = World.definition!(world, type)
+
+    with {:ok, state} <- Definition.initial(spec, attrs) do
+      actor = %Actor{
+        world: world,
+        type: type,
+        id: id,
+        version: spec.version,
+        state: state,
+        revision: opts[:revision],
+        mission: opts[:mission]
+      }
+
+      prepare(actor, request, opts[:local], opts[:now])
     end
   end
 
@@ -67,6 +91,7 @@ defmodule EntiaWorld.Engine do
       id: actor.id,
       revision: actor.revision,
       state: actor.state,
+      record: actor.record,
       before: actor.state,
       mission: actor.mission,
       local: local,
@@ -169,7 +194,7 @@ defmodule EntiaWorld.Engine do
   end
 
   # Only new fields can introduce process-local terms into persistent state.
-  defp changed_fields(%{revision: nil}, state), do: state
+  defp changed_fields(%{revision: nil, record: nil}, state), do: state
   defp changed_fields(%{migrated: true}, state), do: state
 
   defp changed_fields(actor, state) do

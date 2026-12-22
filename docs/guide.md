@@ -236,8 +236,10 @@ For a longer example, [send 500 workers to one shared resource](../examples/mini
 <summary>Persistence, retries, and trusted APIs</summary>
 
 - The default is `:durable` persistence with a write-ahead log. `persistence: {:buffered, 25}` batches disk writes and can lose recent changes on an abrupt shutdown.
-- The runtime usually patches only changed fields. A revision conflict allows two retries. Keep external effects out of callbacks and use idempotency keys for outside services.
-- A handler that explicitly rejects durable work records the failure in `ew_failure` and acknowledges the message. Removing an actor cancels its pending mail and reserves its identity against accidental reuse.
+- The runtime usually patches only changed fields. Keep external effects out of callbacks and use idempotency keys for outside services.
+- Conflicts run again with a growing delay. A command allows two retries, `World.transaction/3`, `Actor.atomic/3` and `Actor.transaction/4` eight. Pass `retries:` to change it. An actor coordinating a transaction serves other work between attempts, so two actors can change each other.
+- An exception in a handler reaches the caller as `{:error, {:actor_exit, reason}}`. The process, its local state and the other actors keep running. A durable message that raises is tried three times. Later mail waits for it, to keep the order.
+- Work that a handler rejects, or that raised three times, is recorded in `ew_failure` and acknowledged. Removing an actor cancels its pending mail and reserves its identity against accidental reuse.
 - Increase the actor version and implement `migrate(old_version, state)` for schema changes. Use strings for dynamic values and atoms defined in code for names.
 - The demo uses trusted local callers. Keep `Actor.send/4`, `Actor.event/4`, raw snapshots, and subscriptions behind your server’s authorization boundary. Validate client input and bind commands to the authenticated player.
 

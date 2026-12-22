@@ -5,7 +5,7 @@ defmodule EntiaWorld.Observer do
   on the wire. Updates converge to the latest state and may coalesce revisions.
   """
   alias EntiaDB, as: DB
-  alias EntiaWorld.Query
+  alias EntiaWorld.{Query, Store}
 
   defstruct [:world, :opts, :owner, :revision, rows: %{}, subscriptions: %{}]
 
@@ -59,12 +59,10 @@ defmodule EntiaWorld.Observer do
   end
 
   defp refresh(%{world: world, opts: opts} = view) do
-    {type, id} = opts[:as]
-    key = DB.object(type, id)
-
     # Start new subscriptions at a revision taken before reading the viewer.
     # A move during refresh is replayed even when it crosses cell boundaries.
-    with {:ok, _, rev} <- DB.snapshot(world.db, key, fields: [:x, :y]),
+    with {:ok, key} <- Store.object(world, opts[:as]),
+         {:ok, _, rev} <- DB.snapshot(world.db, key, fields: [:x, :y]),
          {:ok, window} <- Query.window(world, opts),
          {:ok, subs} <- move(view, [key | window.cells], rev) do
       result = Query.rows(world, opts, window)

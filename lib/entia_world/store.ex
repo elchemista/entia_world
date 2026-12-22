@@ -1,9 +1,10 @@
 defmodule EntiaWorld.Store do
   @moduledoc false
   alias EntiaDB, as: DB
-  alias EntiaWorld.{Actor, World}
+  alias EntiaDB.Transaction
+  alias EntiaWorld.{Actor, Record, World}
 
-  def configure(db, module, id, opts) do
+  def prepare(module) do
     definition = module.__world__()
     actors = Map.new(definition.actors, fn {type, mod} -> {type, mod.__actor__()} end)
     schema = %{definition | actors: actors}
@@ -15,6 +16,11 @@ defmodule EntiaWorld.Store do
 
     for {law, _} <- schema.laws, do: Code.ensure_loaded!(law)
     for {_, profile} <- schema.rulesets, {law, _} <- profile.laws, do: Code.ensure_loaded!(law)
+    schema
+  end
+
+  def configure(db, module, id, opts) do
+    schema = prepare(module)
     metadata = DB.object(:ew_world, id)
 
     with :ok <- persistent({schema, opts}),
@@ -113,7 +119,10 @@ defmodule EntiaWorld.Store do
   end
 
   defp declarations(schema, persistence) do
-    types = Map.keys(schema.actors) |> Enum.sort()
+    {bound, native} =
+      Enum.split_with(schema.actors, fn {_, spec} -> Record.binding_for(spec.module) end)
+
+    types = Enum.sort(for {type, _} <- native, do: type)
     grid = if schema.cell_size, do: " SPATIAL USING x,y CELL #{schema.cell_size}", else: ""
 
     policy =
@@ -122,8 +131,14 @@ defmodule EntiaWorld.Store do
         {:buffered, ms} -> "BUFFERED #{ms} MS"
       end
 
+    # A mapped record retains its own persistence, ownership and indexes.
+    # An empty world still needs a selector for subscriptions.
+    sources = if types == [], do: ["ew_empty"], else: types
+
     world =
-      "DEFINE WORLD ew_scene BY world_id FOR #{Enum.join(types, ",")}#{grid} PERSIST #{policy} END"
+      "DEFINE WORLD ew_scene BY world_id FOR #{Enum.join(sources, ",")}#{grid} PERSIST #{policy} END"
+
+    mailboxes = for {type, _} <- bound, do: "DEFINE ACTOR #{type} MAILBOX #{policy} END"
 
     # Native event lifetimes also make deletion cancel mail, revoke leases and
     # reject sends to missing actors. Only the engine uses the reserved prefix.
@@ -133,16 +148,34 @@ defmodule EntiaWorld.Store do
       end
 
     groups =
-      for {type, actor} <- schema.actors, {:belongs_to, parent} <- actor.relations do
+      for {type, actor} <- native, {:belongs_to, parent} <- actor.relations do
         "DEFINE GROUP #{group(parent, type)} BY #{parent}_id FOR #{type}"
       end
 
-    Enum.join([world] ++ groups ++ actors, "\n")
+    Enum.join([world] ++ groups ++ actors ++ mailboxes, "\n")
   end
 
   def group(parent, child), do: "ew_rel_#{byte_size(to_string(parent))}_#{parent}_#{child}"
 
+  def identity(%{record: %{} = _row} = actor), do: Record.identity(actor)
+  def identity(actor), do: DB.object(actor.type, actor.id)
+
+  # A mapped actor lives in its record, not in an object named after its type.
+  def object(world, {type, id}) do
+    case Record.binding_for(World.definition!(world, type).module) do
+      nil -> {:ok, DB.object(type, id)}
+      binding -> Record.object(binding, id)
+    end
+  end
+
   def fetch(world, type, id) do
+    case Record.binding_for(World.definition!(world, type).module) do
+      nil -> fetch_native(world, type, id)
+      binding -> Record.fetch(world, type, id, binding)
+    end
+  end
+
+  defp fetch_native(world, type, id) do
     with {:ok, [row], _} <- DB.fetch(world.db, [DB.object(type, id)]) do
       if row, do: load(world, type, row), else: {:error, :not_found}
     end
@@ -197,17 +230,60 @@ defmodule EntiaWorld.Store do
   def data?(v), do: is_number(v) or is_atom(v) or is_binary(v)
 
   def commit(actor, ctx, authority, message) do
-    object = DB.object(actor.type, actor.id)
-    checks = [{:expect, object, actor.revision} | target_check(ctx.target, object)]
-    ack = if message, do: [{:ack, message}], else: []
-    writes = changes(actor, ctx, object)
+    World.transaction(
+      actor.world,
+      fn ->
+        if match?(%DB.Lease{}, authority), do: Transaction.authorize(authority)
+        if message, do: Transaction.stage({:ack, message})
 
-    outbox = Enum.reverse(ctx.outbox) |> Enum.map(&operation(&1, Actor.address(actor)))
-    ops = checks ++ ack ++ writes ++ outbox ++ history(actor, ctx)
+        case stage(actor, ctx, []) do
+          {:ok, _} -> :committed
+          {:error, reason} -> Transaction.rollback(reason)
+        end
+      end,
+      return: :revision,
+      retries: 0
+    )
+  end
 
-    with {:ok, rev} <- DB.write(authority, ops) do
-      EntiaWorld.Subscriber.notify(actor, ctx, rev)
-      {:ok, rev}
+  # Records and native objects share the same validation, outbox, lease
+  # fencing and notification boundary, even when they target one another.
+  def stage(actor, ctx, opts) do
+    with {:ok, next} <- persist(actor, ctx, opts) do
+      for check <- target_check(ctx.target, identity(actor)), do: Transaction.stage(check)
+
+      for op <- Enum.reverse(next.outbox),
+          do: Transaction.stage(operation(op, Actor.address(actor)))
+
+      for op <- history(actor, ctx), do: Transaction.stage(op)
+
+      if Enum.any?(next.outbox, &match?({:emit, _, _}, &1)), do: notify_later(actor, next)
+      {:ok, next}
+    end
+  end
+
+  defp notify_later(actor, ctx),
+    do: Transaction.after_commit(&EntiaWorld.Subscriber.notify(actor, ctx, &1))
+
+  defp persist(%{record: %{} = _row} = actor, ctx, opts), do: Record.stage(actor, ctx, opts)
+
+  defp persist(actor, ctx, _) do
+    object = identity(actor)
+
+    if Record.binding_for(Actor.definition(actor).module) do
+      if map_size(ctx.changes) == 0 and is_nil(ctx.removal) and ctx.mission == actor.mission,
+        do: {:ok, ctx},
+        else: {:error, :not_found}
+    else
+      persist_native(actor, ctx, object)
+    end
+  end
+
+  defp persist_native(actor, ctx, object) do
+    with :ok <- Transaction.reserve(object) do
+      Transaction.stage({:expect, object, actor.revision})
+      Enum.each(changes(actor, ctx, object), &Transaction.stage/1)
+      {:ok, ctx}
     end
   end
 
@@ -231,11 +307,30 @@ defmodule EntiaWorld.Store do
   defp target_check(nil, _), do: []
 
   defp target_check(target, object) do
-    key = DB.object(target.type, target.id)
+    key = identity(target)
     if key == object, do: [], else: [{:expect, key, target.revision}]
   end
 
   defp gone(actor), do: DB.object("ew_gone_#{actor.type}", actor.id)
+
+  @doc "Build an EntiaDB write for a replaceable, passive spatial projection."
+  def projection(world, {type, id}, attrs) do
+    spec = World.definition!(world, type)
+
+    unless spec.mode == :passive and is_nil(Record.binding_for(spec.module)),
+      do: raise(ArgumentError, "projection requires a passive native type")
+
+    :ok = World.permitted?(world, type)
+    {:ok, state} = EntiaWorld.Definition.initial(spec, attrs)
+    :ok = EntiaWorld.Definition.validate(spec.fields, state)
+    :ok = persistent(state)
+    {:put, DB.object(type, id), snapshot(state, world.id, spec.version)}
+  end
+
+  defp snapshot(state, world_id, version) do
+    fields = Map.new(state, fn {name, value} -> {name, encode(value)} end)
+    Map.merge(fields, %{world_id: world_id, ew_version: version})
+  end
 
   defp changes(actor, %{removal: reason} = ctx, object) when not is_nil(reason) do
     [{:delete, object}, {:put, gone(actor), %{at: ctx.now, reason: DB.etf(reason)}}]
@@ -249,8 +344,7 @@ defmodule EntiaWorld.Store do
         Enum.any?(actor.state, fn {key, _} -> not Map.has_key?(ctx.state, key) end)
 
     if replace do
-      fields = Map.new(ctx.state, fn {name, value} -> {name, encode(value)} end)
-      fields = Map.merge(fields, %{world_id: actor.world.id, ew_version: actor.version})
+      fields = snapshot(ctx.state, actor.world.id, actor.version)
       fields = if ctx.mission, do: Map.put(fields, :ew_mission, DB.etf(ctx.mission)), else: fields
       checks = if is_nil(actor.revision), do: [{:expect, gone(actor), nil}], else: []
       checks ++ [{:put, object, fields}]
@@ -293,7 +387,19 @@ defmodule EntiaWorld.Store do
     op = {kind, Actor.address(actor), name, payload, opts}
 
     with :ok <- validate_outbox(actor.world, [op]), true <- data?(op) do
-      DB.write(actor.world.db, [operation(op, nil)])
+      db = actor.world.db
+
+      case Transaction.database() do
+        nil ->
+          DB.write(db, [operation(op, nil)])
+
+        ^db ->
+          :ok = Transaction.stage(operation(op, nil))
+          {:ok, :staged}
+
+        _ ->
+          {:error, :wrong_database}
+      end
     else
       false -> {:error, :non_persistent_data}
       error -> error

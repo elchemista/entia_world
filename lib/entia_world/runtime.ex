@@ -3,14 +3,109 @@ defmodule EntiaWorld.Runtime do
   use GenServer
   require Logger
   alias EntiaDB, as: DB
+  alias EntiaDB.Transaction
   alias EntiaWorld.{Actor, Engine, Store, World}
 
   @lease_ms 120_000
+  @runtime_lease {__MODULE__, :lease}
+  # Work that lost a race, as opposed to work that was refused.
+  @conflicts [:lease_busy, :revision_conflict, :unique_conflict]
+  # Two actors can prepare changes for each other. Give up early: the retry
+  # runs after this process has served the other one.
+  @prepare_ms 500
+  @crash_attempts 3
 
   def activate(world, {type, _} = address) do
     case Actor.whereis(world, address) do
       nil -> start_worker(world, address, World.definition!(world, type).mode)
       pid -> {:ok, pid}
+    end
+  end
+
+  @doc "Wake an on-demand actor on durable deliveries, including after a restart."
+  def listen(world, type) do
+    DB.on_ready(world.db, type, fn {:actor, _, id} -> ensure(world, {type, id}) end)
+  end
+
+  def ensure(world, {type, _} = address, attrs \\ %{}) do
+    record = EntiaWorld.Record.binding_for(World.definition!(world, type).module)
+    pid = Actor.whereis(world, address)
+
+    cond do
+      pid -> {:ok, pid}
+      record -> activate(world, address)
+      true -> create_and_activate(world, address, attrs)
+    end
+  end
+
+  defp create_and_activate(world, {type, id} = address, attrs) do
+    result =
+      with {:error, :not_found} <- World.get(world, address),
+           do: Engine.create(world, type, id, attrs)
+
+    case result do
+      {:ok, _} -> activate(world, address)
+      {:error, :already_exists_or_removed} -> activate(world, address)
+      error -> error
+    end
+  end
+
+  def transaction(world, address, operation, opts) do
+    with {:ok, pid} <- ensure(world, address) do
+      if pid == self(),
+        do: transact(world, operation, opts),
+        else: GenServer.call(pid, {:ew_transaction, operation, opts}, :infinity)
+    end
+  catch
+    :exit, {reason, {GenServer, :call, _}} -> {:error, {:actor_exit, reason}}
+  end
+
+  defp transact(world, operation, opts) do
+    {after_commit, opts} = Keyword.pop(opts, :after_commit)
+
+    result =
+      World.transaction(
+        world,
+        fn ->
+          Transaction.authorize(Process.get(@runtime_lease))
+          operation.()
+        end,
+        opts
+      )
+
+    if after_commit && match?({:ok, _}, result), do: after_commit.()
+    result
+  end
+
+  # Only persistent state participates in a caller-owned transaction.
+  # An active native actor prepares under its own lease. Its local process
+  # state is never published speculatively to the transaction coordinator.
+  def stage(actor, request, opts) do
+    now = opts[:now]
+
+    cond do
+      actor.record != nil or Actor.definition(actor).mode == :passive ->
+        with {:ok, ctx} <-
+               Engine.prepare(actor, request, Keyword.get(opts, :local, actor.data), now),
+             do: Store.stage(actor, ctx, opts)
+
+      Actor.whereis(actor) == self() ->
+        {:error, :recursive_actor_command}
+
+      true ->
+        with {:ok, ctx, lease} <- prepare(actor, {:ew_prepare, request, now, actor.revision}),
+             :ok <- Transaction.authorize(lease),
+             do: Store.stage(actor, ctx, opts)
+    end
+  end
+
+  defp prepare(actor, message) do
+    case request(actor, message, 1, @prepare_ms) do
+      {:error, {:actor_exit, :timeout}} ->
+        {:error, %DB.Error{code: :lease_busy, phase: :execute, message: "actor is busy"}}
+
+      result ->
+        result
     end
   end
 
@@ -44,13 +139,13 @@ defmodule EntiaWorld.Runtime do
 
   def call(actor, request), do: request(actor, {:ew_dispatch, request})
 
-  def request(actor, request, retries \\ 1) do
+  def request(actor, request, retries \\ 1, timeout \\ 15_000) do
     with {:ok, pid} <- Actor.activate(actor) do
-      GenServer.call(pid, request, 15_000)
+      GenServer.call(pid, request, timeout)
     end
   catch
     :exit, {reason, _} when reason in [:normal, :noproc] and retries > 0 ->
-      request(actor, request, retries - 1)
+      request(actor, request, retries - 1, timeout)
 
     :exit, {reason, _} ->
       {:error, {:actor_exit, reason}}
@@ -74,6 +169,7 @@ defmodule EntiaWorld.Runtime do
 
     case claim(world.db, {:actor, type, id}) do
       {:ok, lease} ->
+        Process.put(@runtime_lease, lease)
         Process.send_after(self(), :ew_renew, div(@lease_ms, 2))
         module = World.definition!(world, type).module
 
@@ -83,7 +179,9 @@ defmodule EntiaWorld.Runtime do
           module: module,
           lease: lease,
           local: nil,
-          deadline: nil
+          deadline: nil,
+          failed: nil,
+          retrying: 0
         }
 
         {:ok, state, {:continue, :activate}}
@@ -109,13 +207,17 @@ defmodule EntiaWorld.Runtime do
 
   @impl true
   def handle_continue(:activate, state) do
-    case World.get(state.world, state.address) do
+    case inbox_actor(state) do
       {:ok, actor} ->
-        local =
-          if function_exported?(state.module, :handle_activate, 2),
-            do: state.module.handle_activate(actor.state, Engine.context(actor, nil))
+        if actor.record do
+          Registry.register(
+            EntiaWorld.Registry,
+            {:record, state.world.db, Store.identity(actor)},
+            state.address
+          )
+        end
 
-        active(%{state | local: local})
+        active(%{state | local: activate_local(state.module, actor)})
 
       {:error, :not_found} ->
         {:stop, :normal, state}
@@ -125,11 +227,30 @@ defmodule EntiaWorld.Runtime do
     end
   end
 
+  # A resident restarts at once. Slow down one that cannot start, so that it
+  # does not use up the restart budget shared with every other actor.
+  defp activate_local(module, actor) do
+    if function_exported?(module, :handle_activate, 2),
+      do: module.handle_activate(actor.state, Engine.context(actor, nil))
+  rescue
+    error ->
+      Process.sleep(200)
+      reraise error, __STACKTRACE__
+  end
+
   @impl true
   def handle_call(_, _, %{retired: true} = state), do: {:reply, {:error, :not_found}, state}
 
+  def handle_call({:ew_transaction, operation, opts}, from, state),
+    do: coordinate(state, {operation, opts, from}, 0)
+
+  def handle_call({:ew_prepare, request, now, revision}, _, state) do
+    result = guarded(state, fn -> prepare_change(state, request, now, revision) end)
+    {:reply, result, touch(state)}
+  end
+
   def handle_call({:ew_dispatch, request}, from, state) do
-    result = execute(state, request, nil)
+    result = guarded(state, fn -> execute(state, request, nil) end)
 
     case result do
       {:ok, %{removal: nil} = ctx} ->
@@ -165,18 +286,29 @@ defmodule EntiaWorld.Runtime do
   def handle_info(_, %{retired: true} = state), do: {:noreply, state}
 
   def handle_info({:entia_db, %DB.Message{lease: lease} = message}, %{lease: lease} = state) do
-    case execute(state, Store.unpack(message), message) do
+    case guarded(state, fn -> execute(state, Store.unpack(message), message) end) do
       {:ok, ctx} ->
-        committed(state, ctx)
+        committed(%{state | failed: nil}, ctx)
 
       {:rejected, reason} ->
-        Logger.warning("Rejected work for #{inspect(state.address)} — #{inspect(reason)}")
-        active(state)
+        rejected(state, reason)
+
+      # Later mail waits for this message, so a retry keeps the order.
+      {:error, %DB.Error{code: code}} when code in @conflicts ->
+        redeliver(state, message)
+
+      {:error, {:actor_exit, {reason, _}}} ->
+        if attempts(state, message) + 1 < @crash_attempts,
+          do: redeliver(state, message),
+          else: abandon(state, message, reason)
 
       {:error, reason} ->
         {:stop, reason, state}
     end
   end
+
+  def handle_info({:ew_transaction, work, attempt}, state),
+    do: coordinate(%{state | retrying: state.retrying - 1}, work, attempt)
 
   def handle_info({:entia_db, _}, state), do: {:noreply, state}
 
@@ -205,9 +337,84 @@ defmodule EntiaWorld.Runtime do
   def handle_info(info, state) do
     case execute(state, {:info, :info, info, nil}, nil) do
       {:ok, ctx} -> committed(state, ctx)
+      {:error, :not_found} -> {:stop, :normal, state}
       {:error, _} -> {:noreply, state}
     end
   end
+
+  # Between attempts the process serves its mailbox, including changes that the
+  # other side of the conflict may need from this very actor.
+  defp coordinate(state, {operation, opts, from} = work, attempt) do
+    limit = opts[:retries] || state.world.transaction_options[:retries] || 0
+    once = Keyword.put(opts, :retries, 0)
+
+    case guarded(state, fn -> transact(state.world, operation, once) end) do
+      {:error, %DB.Error{code: code}} when code in @conflicts and attempt < limit ->
+        Process.send_after(self(), {:ew_transaction, work, attempt + 1}, backoff(attempt))
+        active(%{state | retrying: state.retrying + 1})
+
+      result ->
+        GenServer.reply(from, result)
+        active(state)
+    end
+  end
+
+  defp prepare_change(state, request, now, revision) do
+    with {:ok, actor} <- World.get(state.world, state.address),
+         true <- actor.revision == revision,
+         {:ok, ctx} <- Engine.prepare(actor, request, state.local, now) do
+      if ctx.local === state.local and is_nil(ctx.removal),
+        do: {:ok, %{ctx | local: nil}, state.lease},
+        else: {:error, :non_transactional_local_change}
+    else
+      false -> {:error, %DB.Error{code: :revision_conflict, message: "actor changed"}}
+      error -> error
+    end
+  end
+
+  # A failing handler must not take the process down: its restarts count
+  # against the supervisor of every actor in the world.
+  defp guarded(state, work) do
+    work.()
+  catch
+    kind, reason ->
+      Logger.error(
+        "Actor #{inspect(state.address)} failed: " <>
+          Exception.format(kind, reason, __STACKTRACE__)
+      )
+
+      {:error, {:actor_exit, {reason, __STACKTRACE__}}}
+  end
+
+  defp attempts(%{failed: {id, count}}, %{id: id}), do: count
+  defp attempts(_, _), do: 0
+
+  defp redeliver(state, message) do
+    count = attempts(state, message)
+    Process.send_after(self(), {:entia_db, message}, backoff(count))
+    active(%{state | failed: {message.id, count + 1}})
+  end
+
+  defp abandon(state, message, reason) do
+    case Store.reject(message, reason) do
+      {:ok, _} -> rejected(state, reason)
+      {:error, error} -> {:stop, error, state}
+    end
+  end
+
+  defp rejected(state, reason) do
+    Logger.warning("Rejected work for #{inspect(state.address)} — #{inspect(reason)}")
+    active(%{state | failed: nil})
+  end
+
+  defp backoff(attempt) do
+    delay = min(500, 10 * Integer.pow(2, min(attempt, 6)))
+    delay + :rand.uniform(delay)
+  end
+
+  # Work waiting for another attempt still has a caller or a message to answer.
+  defp idle(%{retrying: count, failed: failed} = state) when count > 0 or failed != nil,
+    do: active(state)
 
   defp idle(state) do
     action =
@@ -235,9 +442,88 @@ defmodule EntiaWorld.Runtime do
     :ok
   end
 
+  defp execute(state, {kind, _, _, _} = request, nil) when kind in [:command, :start] do
+    if EntiaWorld.Record.binding_for(state.module) do
+      World.transaction(state.world, fn ->
+        Transaction.authorize(state.lease)
+        ctx = Actor.transition!(state.world, state.address, request)
+        %{ctx | local: state.local}
+      end)
+    else
+      execute_native(state, request, nil)
+    end
+  end
+
   defp execute(state, request, message) do
-    with {:ok, actor} <- World.get(state.world, state.address) do
+    if message && :atomic_mail in state.module.__actor__().traits do
+      delivery(state, request, message)
+    else
+      execute_native(state, request, message)
+    end
+  end
+
+  defp execute_native(state, request, message) do
+    with {:ok, actor} <- inbox_actor(state) do
       Engine.run(actor, request, state.lease, message, state.local)
+    end
+  end
+
+  # Enlist the handler before it touches any other actors. A failed
+  # attempt leaves the delivery pending, including when a lease expires.
+  defp delivery(state, request, message) do
+    result =
+      World.transaction(
+        state.world,
+        fn ->
+          Transaction.authorize(state.lease)
+          Transaction.stage({:ack, message})
+
+          with {:ok, actor} <- inbox_actor(state),
+               {:prepared, {:ok, ctx}} <- {:prepared, Engine.prepare(actor, request, state.local)},
+               {:ok, saved} <- Store.stage(actor, ctx, []) do
+            saved
+          else
+            {:prepared, {:error, %DB.Error{} = error}} -> Transaction.rollback(error)
+            {:prepared, {:error, reason}} -> Transaction.rollback({:rejected, reason})
+            {:error, reason} -> Transaction.rollback(reason)
+          end
+        end,
+        retries: 0
+      )
+
+    case result do
+      {:error, {:rejected, reason}} ->
+        with {:ok, _} <- Store.reject(message, reason), do: {:rejected, reason}
+
+      other ->
+        other
+    end
+  end
+
+  defp inbox_actor(state) do
+    case World.get(state.world, state.address) do
+      {:error, :not_found} = error ->
+        # A detached inbox can outlive its record. Its handler may settle
+        # stale mail, but cannot recreate the record.
+        if :detached_inbox in state.module.__actor__().traits do
+          {type, id} = state.address
+          spec = state.module.__actor__()
+
+          {:ok,
+           %Actor{
+             type: type,
+             id: id,
+             world: state.world,
+             version: spec.version,
+             revision: 0,
+             state: EntiaWorld.Definition.defaults(spec.fields)
+           }}
+        else
+          error
+        end
+
+      result ->
+        result
     end
   end
 

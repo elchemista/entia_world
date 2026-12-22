@@ -37,7 +37,13 @@ defmodule EntiaWorld.Instance do
   end
 
   defp start_runtime(world) do
-    {:ok, sup} = DynamicSupervisor.start_link(strategy: :one_for_one)
+    {:ok, sup} =
+      DynamicSupervisor.start_link(
+        strategy: :one_for_one,
+        max_restarts: 1_000,
+        max_seconds: 5
+      )
+
     world = %{world | supervisor: sup, owner: self()}
 
     for {type, module} <- World.definition(world).actors do
@@ -50,18 +56,19 @@ defmodule EntiaWorld.Instance do
   defp start_type(_, _, :passive), do: :ok
 
   defp start_type(world, type, :resident) do
-    {:ok, objects} = DB.members(world.db, DB.World.of_type(world.selector, type))
+    case EntiaWorld.Record.binding_for(World.definition!(world, type).module) do
+      nil ->
+        {:ok, objects} = DB.members(world.db, DB.World.of_type(world.selector, type))
+        for {:object, _, id} <- objects, do: {:ok, _} = Runtime.activate(world, {type, id})
 
-    for {:object, _, id} <- objects do
-      {:ok, _pid} = Runtime.activate(world, {type, id})
+      binding ->
+        {:ok, actors} = EntiaWorld.Record.find(world, type, binding, binding[:where] || [], :all)
+        for actor <- actors, do: {:ok, _} = Runtime.activate(world, {type, actor.id})
     end
   end
 
   defp start_type(world, type, :on_demand) do
-    {:ok, _} =
-      DB.on_ready(world.db, type, fn {:actor, _, id} ->
-        Runtime.activate(world, {type, id})
-      end)
+    {:ok, _} = Runtime.listen(world, type)
   end
 
   @impl true
