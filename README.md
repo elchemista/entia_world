@@ -1,5 +1,14 @@
 # EntiaWorld
 
+[![CI](https://github.com/elchemista/entia_world/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/elchemista/entia_world/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![Elixir: 1.20+](https://img.shields.io/badge/Elixir-1.20%2B-4B275F?logo=elixir)](mix.exs)
+[![Rust: 1.91+](https://img.shields.io/badge/Rust-1.91%2B-B7410E?logo=rust)](docs/guide.md#install-in-your-own-game)
+[![Credo: strict](https://img.shields.io/badge/Credo-strict-4B275F)](docs/guide.md#check-a-local-checkout)
+[![Dialyzer: type analysis](https://img.shields.io/badge/Dialyzer-type%20analysis-4B275F)](docs/guide.md#check-a-local-checkout)
+
+![A knight, a skeletal figure, and a glowing shrine in a stone crypt](docs/assets/entia-world-banner.webp)
+
 **A persistent actor engine for MMORPGs, strategy games, and AI simulations.** Elixir/OTP runs the actors. [EntiaDB](https://github.com/elchemista/entia_db), an embedded Rust database, remembers where they are, what they own, and which messages are waiting.
 
 ## A knight enters a crypt
@@ -150,3 +159,7 @@ mix run examples/crypt.exs 21   # Six tiles away. The skeleton survives.
 - **AI agents** · [Inspect available actions, preview commands, and observe nearby actors](docs/guide.md#let-an-agent-preview-an-attack).
 
 [Install EntiaWorld](docs/guide.md#install-in-your-own-game) · [Developer guide](docs/guide.md) · [500-agent benchmark](docs/guide.md#local-benchmark-with-500-agents) · [Notebook source](livebooks/ironvale.livemd)
+
+## License
+
+EntiaWorld is licensed under the [MIT License](LICENSE).
