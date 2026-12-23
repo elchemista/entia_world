@@ -203,6 +203,8 @@ defmodule EntiaWorld.Families do
   end
 
   @idle 60_000
+  # Families placed together: their bodies share the heap.
+  @batch 100
 
   @impl true
   def init(opts) do
@@ -418,35 +420,48 @@ defmodule EntiaWorld.Families do
 
   # Assign bodies to their current roots and recompute exactly those families.
   defp place(s, ids, bodies, stale) do
-    groups =
-      ids |> Enum.filter(&is_map_key(bodies, &1)) |> Enum.group_by(&find_root(s, &1, bodies, []))
+    groups = ids |> Enum.filter(&is_map_key(bodies, &1)) |> by_root(links(s, bodies))
+    gone = Enum.reject(ids, &is_map_key(bodies, &1))
+    settle(s, groups, gone, stale, fn _ -> bodies end)
+  end
 
+  # `fetch` gives the bodies of the families about to be placed, a batch at a time.
+  defp settle(s, groups, gone, stale, fetch) do
     before = Enum.flat_map(stale, &keys(s.view, &1))
 
     added =
-      Enum.flat_map(groups, fn {root, members} ->
-        put_family(s, root, family(s, root, members, bodies), bodies)
+      groups
+      |> Stream.chunk_every(@batch)
+      |> Enum.flat_map(fn batch ->
+        bodies = fetch.(for {_, members} <- batch, id <- members, do: id)
+
+        Enum.flat_map(batch, fn {root, members} ->
+          put_family(s, root, family(s, root, members, bodies), bodies)
+        end)
       end)
 
     removed =
       for root <- stale, not is_map_key(groups, root), area <- drop_family(s, root), do: area
 
-    gone = for id <- ids, not is_map_key(bodies, id), do: {:root, id}
+    gone = for id <- gone, do: {:root, id}
     # A body can leave one family for another: delete only what nobody wrote.
     kept = for {root, _} <- groups, key <- keys(s.view, root), into: MapSet.new(), do: key
     for key <- before ++ gone, key not in kept, do: :ets.delete(s.view.table, key)
     added ++ removed
   end
 
+  defp links(s, bodies), do: Map.new(bodies, fn {id, body} -> {id, parent(s, body)} end)
+  defp by_root(ids, links), do: Enum.group_by(ids, &find_root(&1, links, []))
+
   defp keys(view, root), do: get(view, {:keys, root}, []) ++ get(view, {:awake_keys, root}, [])
 
   # A missing parent, or a cycle the domain failed to reject, makes a root.
-  defp find_root(s, id, bodies, seen) do
-    parent = parent(s, bodies[id])
+  defp find_root(id, links, seen) do
+    parent = links[id]
 
-    if is_nil(parent) or id in seen or not is_map_key(bodies, parent),
+    if is_nil(parent) or id in seen or not is_map_key(links, parent),
       do: id,
-      else: find_root(s, parent, bodies, [id | seen])
+      else: find_root(parent, links, [id | seen])
   end
 
   defp family(s, root, ids, bodies) do
@@ -513,8 +528,12 @@ defmodule EntiaWorld.Families do
 
   defp rebuild(s, change \\ %{bodies: [], moved: [], objects: []}) do
     if s.sub, do: DB.unsubscribe(s.sub)
-    {s, others, bodies} = load(s)
-    roots = for {id, body} <- bodies, find_root(s, id, bodies, []) == id, do: body
+    {s, others, refs} = load(s)
+    # The world never stands in this heap at once: first who belongs to whom, then
+    # the bodies of a few families at a time, read again from the engine.
+    links = for {id, ref} <- refs, body = body(s, id, ref), into: %{}, do: {id, parent(s, body)}
+    groups = links |> Map.keys() |> by_root(links)
+    roots = for {id, _} <- groups, do: body(s, id, refs[id])
     {frame, rows} = s.module.frame(s.arg, others, roots, s.frame)
     previous = s.frame
     s = %{s | frame: frame}
@@ -522,7 +541,9 @@ defmodule EntiaWorld.Families do
     stale = s.view.table |> :ets.match({{:members, :"$1"}, :_}) |> List.flatten()
     known = s.view.table |> :ets.match({{:root, :"$1"}, :_, :_, :_}) |> List.flatten()
     :ets.delete_all_objects(s.orphans)
-    areas = place(s, MapSet.new(Map.keys(bodies) ++ known), bodies, stale)
+    gone = Enum.reject(known, &is_map_key(links, &1))
+    fetch = fn ids -> Map.new(ids, &{&1, body(s, &1, refs[&1])}) end
+    areas = settle(s, groups, gone, stale, fetch)
     s = publish(s, areas, Map.put(change, :frame, {previous, frame}))
     # The whole world passed through this heap.
     :erlang.garbage_collect()
@@ -547,18 +568,14 @@ defmodule EntiaWorld.Families do
         {members, others} = Enum.split_with(rows, &match?({{:object, ^type, _}, _}, &1))
         others = for {key, ref} <- others, do: {key, DB.Ref.to_map(ref)}
 
-        bodies =
-          for {{_, _, id}, ref} <- members,
-              body = s.module.body(id, DB.Ref.to_map(ref)),
-              into: %{},
-              do: {id, body}
-
-        {%{s | sub: sub}, others, bodies}
+        {%{s | sub: sub}, others, Map.new(members, fn {{_, _, id}, ref} -> {id, ref} end)}
 
       {:error, _} ->
         load(s)
     end
   end
+
+  defp body(s, id, ref), do: s.module.body(id, DB.Ref.to_map(ref))
 
   defp publish(%{view: view} = s, areas, change) do
     generation = get(view, :generation, 0)

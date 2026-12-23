@@ -239,6 +239,7 @@ These modules derive fast answers from committed records. One process owns each 
 | --- | --- |
 | Which systems, houses or caravans are in view? | `EntiaWorld.Families` keeps the place of every group of bodies. It loads the bodies when somebody looks and lets them go after a quiet minute. |
 | What does one map cell show to its viewers? | `EntiaWorld.CellView` shares one process per open cell and sends only what changed. |
+| When will the caravan pass the watchtower? | `EntiaWorld.Passage` gives the entry and exit instants of a route through a circle. Schedule those two and compute nothing in between. |
 | What does this kingdom own? | `EntiaWorld.Holdings` keeps an actor's records in memory. It computes a total once per change. |
 | Who is in this harbour, or headed for it? | `EntiaWorld.Directory` lists a row under every key you look for: harbour, owner, target. |
 | Which routes cross this storm? | `EntiaWorld.Pyramid` lists short routes in small cells and long ones in large cells. A search depends on the size of the storm, not on the number of routes. |
