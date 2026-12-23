@@ -33,6 +33,18 @@ defmodule EntiaWorld.RecordTest do
     assert {:error, :not_found} = World.get(w, {:citizen, "ada"})
   end
 
+  test "a rule writes the relationship behind an alias only where the binding allows it", %{w: w} do
+    {:ok, _} = insert(w, id: "ada", city: "Turin", note: "kept")
+    assert citizen(w, "ada").state.home == "Turin"
+    assert :ok = Actor.command(citizen(w, "ada"), :move, to: "Rome")
+    assert %{city: "Rome"} = Records.get(w.db, CitizenRecord, "ada")
+
+    assert {:error, :immutable_record_field} =
+             Actor.command(citizen(w, "ada"), :boast, motto: "lost")
+
+    assert %{note: "kept"} = Records.get(w.db, CitizenRecord, "ada")
+  end
+
   test "a creation callback can change the new record, also before more commands", %{w: w} do
     assert {:ok, %{gold: 3}} =
              World.transaction(w, fn ->

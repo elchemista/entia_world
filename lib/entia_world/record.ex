@@ -9,6 +9,9 @@ defmodule EntiaWorld.Record do
   mission column, a changeset function and a derivation function. Schema
   macros can supply fields as a list of {name, type, options} declarations
   in the record binding. They participate in normal actor validation.
+
+  An alias names a relationship, so actions cannot write it. List in `movable:`
+  those that a rule may change, such as the wagon a crate is loaded on.
   """
   alias EntiaDB.Ecto, as: Objects
   alias EntiaWorld.{Actor, Definition, World}
@@ -306,15 +309,13 @@ defmodule EntiaWorld.Record do
   end
 
   defp write(actor, ctx, opts, binding) do
-    excluded = Keyword.get(binding, :except, [])
-    aliases = Keyword.get(binding, :aliases, [])
     changed = Map.keys(ctx.changes)
 
     cond do
       not is_nil(ctx.removal) ->
         {:error, :record_removal_unsupported}
 
-      Enum.any?(changed, &(&1 in excluded or Keyword.has_key?(aliases, &1))) ->
+      Enum.any?(changed, &immutable?(&1, binding)) ->
         {:error, :immutable_record_field}
 
       actor.mission !== ctx.mission and is_nil(binding[:mission]) ->
@@ -331,9 +332,20 @@ defmodule EntiaWorld.Record do
     end
   end
 
+  defp immutable?(name, binding) do
+    name in Keyword.get(binding, :except, []) or
+      (Keyword.has_key?(Keyword.get(binding, :aliases, []), name) and
+         name not in Keyword.get(binding, :movable, []))
+  end
+
   defp columns(actor, ctx, binding) do
+    aliases = Keyword.get(binding, :aliases, [])
+
+    changes =
+      Map.new(ctx.changes, fn {name, value} -> {Keyword.get(aliases, name, name), value} end)
+
     if actor.mission === ctx.mission,
-      do: ctx.changes,
-      else: Map.put(ctx.changes, binding[:mission], ctx.mission)
+      do: changes,
+      else: Map.put(changes, binding[:mission], ctx.mission)
   end
 end
